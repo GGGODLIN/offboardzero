@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { reconcileRunState } from '../../concordium/runner';
 import {
   MAINNET_PROFILE,
   SponsoredSettlementGate,
@@ -638,12 +639,57 @@ describe('SponsoredSettlementGate persistence, safety, and reconciliation invari
       writeFileSync(garbagePath, 'not-a-sqlite-database', 'utf8');
       expect(() => new FileGateStateStore(garbagePath).load()).toThrow();
 
-      // Long 210-byte filename works cleanly without ENAMETOOLONG
+      // Zero-byte truncated DB and empty-table DB MUST fail closed (never silently treated as empty!)
+      const zeroBytePath = join(dir, 'zero-byte.sqlite');
+      writeFileSync(zeroBytePath, '', 'utf8');
+      expect(() => new FileGateStateStore(zeroBytePath).load()).toThrow(/zero-byte/i);
+
+      const emptyRowPath = join(dir, 'empty-row.sqlite');
+      const emptyRowDb = new DatabaseSync(emptyRowPath);
+      emptyRowDb.exec('CREATE TABLE gate_state (id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL);');
+      emptyRowDb.close();
+      expect(() => new FileGateStateStore(emptyRowPath).load()).toThrow(/missing required singleton/i);
+
+      // Long 210-byte filename works cleanly without ENAMETOOLONG and sets 0600 perms
       const longFile = join(dir, `${'a'.repeat(200)}.sqlite`);
       const longGate = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-long', new FileGateStateStore(longFile));
       expect((await longGate.setFreezeMode('1814', 'FROZEN_OFFBOARDING', 'Long path ok')).freezeMode).toBe(
         'FROZEN_OFFBOARDING',
       );
+      expect(statSync(longFile).mode & 0o777).toBe(0o600);
+
+      // Legacy .json gate state without .sqlite MUST fail explicitly on reconcileRunState
+      const legacyRunId = 'legacy-run-01';
+      writeFileSync(join(dir, `${legacyRunId}-gate-state.json`), '{"schemaVersion":"1.0.0"}', 'utf8');
+      await expect(reconcileRunState({ runId: legacyRunId, stateDir: dir })).rejects.toThrow(
+        /Legacy JSON gate state detected/i,
+      );
+
+      // Whitespace-only sponsor exec.txHash is normalized to null on pending_reconcile so manual reconcile succeeds
+      const wsHashFile = join(dir, 'ws-hash.sqlite');
+      const wsGate = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-ws', new FileGateStateStore(wsHashFile));
+      const wsInv = makeInvoice({ invoiceId: 'inv-ws-hash' });
+      const wsRes = await wsGate.settleInvoice(
+        {
+          invoice: wsInv,
+          payloadCheck: makePayloadCheck(wsInv),
+          executeSponsoredSettlement: async () => ({
+            success: false,
+            txHash: '   ',
+            blockHeight: null,
+            errorReason: 'ambiguous response',
+          }),
+        },
+        makeLookup(baseAgent),
+      );
+      expect(wsRes.decision).toBe('PENDING_RECONCILE');
+      expect(wsRes.txHash).toBeNull();
+      expect(new FileGateStateStore(wsHashFile).load().reservedInvoices['inv-ws-hash']?.txHash).toBeNull();
+      await wsGate.reconcilePendingInvoice('inv-ws-hash', {
+        resolution: 'finalized_success',
+        txHash: 'dd'.repeat(32),
+      });
+      expect(wsGate.getReservedInvoice('inv-ws-hash')?.txHash).toBe('dd'.repeat(32));
 
       // Concurrent dual-gate race on same SQLite DB: ONLY 1 of 2 gates may reserve & execute sponsor callback!
       const raceFile = join(dir, 'dual-race.sqlite');
@@ -686,33 +732,29 @@ describe('SponsoredSettlementGate persistence, safety, and reconciliation invari
       expect(dualCalls).toBe(1);
       expect([res1.decision, res2.decision].sort()).toEqual(['PENDING_RECONCILE', 'SETTLED_FINALIZED']);
 
-      // Real multi-process contention: two separate OS processes racing on the same SQLite state store
+      // Real multi-process contention exercising the ACTUAL FileGateStateStore class from cold start!
       const mpFile = join(dir, 'multiprocess.sqlite');
+      const gateStoreMod = resolve(process.cwd(), 'src/concordium/gate-store.ts');
+      const tsxBin = resolve(process.cwd(), 'node_modules/.bin/tsx');
       const workerScript = `
-        import { DatabaseSync } from 'node:sqlite';
-        const dbPath = process.env.MP_DB;
+        import { FileGateStateStore } from ${JSON.stringify(gateStoreMod)};
+        const store = new FileGateStateStore(process.env.MP_DB);
         const badgeKey = process.env.MP_KEY;
-        const db = new DatabaseSync(dbPath);
-        db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;');
-        db.exec('CREATE TABLE IF NOT EXISTS gate_state (id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL);');
-        db.exec('BEGIN IMMEDIATE;');
-        const row = db.prepare('SELECT payload FROM gate_state WHERE id = 1').get();
-        const state = row ? JSON.parse(row.payload) : { schemaVersion: '1.0.0', lifecycle: {}, reservedInvoices: {} };
-        state.lifecycle[badgeKey] = {
-          canonicalBadgeId: badgeKey,
-          tokenId: badgeKey.split(':').pop(),
-          network: 'testnet',
-          freezeMode: 'REVOKED_PERMANENT',
-          reason: 'mp-worker',
-          updatedAt: new Date().toISOString()
-        };
-        db.prepare('INSERT INTO gate_state (id, payload) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload').run(JSON.stringify(state));
-        db.exec('COMMIT;');
-        db.close();
+        store.mutate((disk) => {
+          disk.lifecycle[badgeKey] = {
+            canonicalBadgeId: badgeKey,
+            tokenId: badgeKey.split(':').pop(),
+            network: 'testnet',
+            freezeMode: 'REVOKED_PERMANENT',
+            reason: 'mp-real-store-worker',
+            updatedAt: new Date().toISOString()
+          };
+          return { nextState: disk, result: true };
+        });
       `;
       const runChild = (badgeKey: string) =>
         new Promise<number>((resolveCode, rejectErr) => {
-          const child = spawn(process.execPath, ['--input-type=module', '-e', workerScript], {
+          const child = spawn(tsxBin, ['-e', workerScript], {
             env: { ...process.env, MP_DB: mpFile, MP_KEY: badgeKey },
             stdio: 'ignore',
           });
@@ -721,11 +763,13 @@ describe('SponsoredSettlementGate persistence, safety, and reconciliation invari
         });
       const k1 = buildCanonicalBadgeId(TESTNET_PROFILE.genesisHash, TESTNET_PROFILE.cis8004, '2001');
       const k2 = buildCanonicalBadgeId(TESTNET_PROFILE.genesisHash, TESTNET_PROFILE.cis8004, '2002');
-      const [c1, c2] = await Promise.all([runChild(k1), runChild(k2)]);
-      expect([c1, c2]).toEqual([0, 0]);
+      const k3 = buildCanonicalBadgeId(TESTNET_PROFILE.genesisHash, TESTNET_PROFILE.cis8004, '2003');
+      const [c1, c2, c3] = await Promise.all([runChild(k1), runChild(k2), runChild(k3)]);
+      expect([c1, c2, c3]).toEqual([0, 0, 0]);
       const mpLoaded = new FileGateStateStore(mpFile).load();
       expect(mpLoaded.lifecycle[k1]?.freezeMode).toBe('REVOKED_PERMANENT');
       expect(mpLoaded.lifecycle[k2]?.freezeMode).toBe('REVOKED_PERMANENT');
+      expect(mpLoaded.lifecycle[k3]?.freezeMode).toBe('REVOKED_PERMANENT');
 
       // Concurrent writer monotonic merge: gateA cannot clobber gateB's newly written REVOKED_PERMANENT
       const mergeFile = join(dir, 'merge.sqlite');

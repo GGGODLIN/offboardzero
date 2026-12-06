@@ -635,22 +635,24 @@ export class SponsoredSettlementGate {
 
         try {
           const exec = await executeSponsoredSettlement();
-          if (exec.success && exec.txHash && exec.txHash.trim().length > 0) {
-            const finalTxHash = exec.txHash.trim();
+          const normalizedTxHash =
+            typeof exec.txHash === 'string' && exec.txHash.trim().length > 0 ? exec.txHash.trim() : null;
+
+          if (exec.success && normalizedTxHash) {
             const settled = this.store.mutate((disk) => {
               const cur = ownGet(disk.reservedInvoices, invoice.invoiceId);
               if (cur?.status === 'settled') {
-                return { result: { txHash: cur.txHash, reusedExisting: cur.txHash !== finalTxHash } };
+                return { result: { txHash: cur.txHash, reusedExisting: cur.txHash !== normalizedTxHash } };
               }
               disk.reservedInvoices[invoice.invoiceId] = {
                 invoiceId: invoice.invoiceId,
                 canonicalBadgeId: derivedCanonical,
                 status: 'settled',
-                txHash: finalTxHash,
+                txHash: normalizedTxHash,
                 expiryIso: payloadCheck.expiryIso ?? null,
                 updatedAt: new Date().toISOString(),
               };
-              return { nextState: disk, result: { txHash: finalTxHash, reusedExisting: false } };
+              return { nextState: disk, result: { txHash: normalizedTxHash, reusedExisting: false } };
             });
             return makeReceipt(
               'SETTLED_FINALIZED',
@@ -667,7 +669,7 @@ export class SponsoredSettlementGate {
             );
           }
 
-          if (exec.preSubmitRejected && !exec.txHash && !exec.timedOutAfterBroadcast) {
+          if (exec.preSubmitRejected && !normalizedTxHash && !exec.timedOutAfterBroadcast) {
             this.store.mutate((disk) => {
               if (ownGet(disk.reservedInvoices, invoice.invoiceId)?.status === 'in_flight') {
                 delete disk.reservedInvoices[invoice.invoiceId];
@@ -695,7 +697,7 @@ export class SponsoredSettlementGate {
                 invoiceId: invoice.invoiceId,
                 canonicalBadgeId: derivedCanonical,
                 status: 'pending_reconcile',
-                txHash: exec.txHash,
+                txHash: normalizedTxHash,
                 expiryIso: payloadCheck.expiryIso ?? null,
                 updatedAt: new Date().toISOString(),
               };
@@ -713,7 +715,7 @@ export class SponsoredSettlementGate {
               checkedAtBlockHeight: h,
               sponsorSignAttempted: true,
               submitAttempted: true,
-              txHash: exec.txHash,
+              txHash: normalizedTxHash,
             },
           );
         } catch (err) {

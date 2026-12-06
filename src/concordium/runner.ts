@@ -1,5 +1,5 @@
 import { createPrivateKey, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { AccountAddress, buildBasicAccountSigner } from '@concordium/web-sdk';
@@ -94,6 +94,12 @@ export async function reconcileRunState(opts: {
   const profile = TESTNET_PROFILE;
   const stateDir = opts.stateDir ?? process.env.OFFBOARDZERO_STATE_DIR ?? resolve(process.cwd(), '.scratch', 'offboardzero', 'state');
   const gateStatePath = join(stateDir, `${opts.runId}-gate-state.sqlite`);
+  const legacyJsonPath = join(stateDir, `${opts.runId}-gate-state.json`);
+  if (!existsSync(gateStatePath) && existsSync(legacyJsonPath)) {
+    throw new Error(
+      `Legacy JSON gate state detected at ${legacyJsonPath} with no matching SQLite DB (${gateStatePath}). Refusing to open empty SQLite state; migrate or audit legacy JSON first.`,
+    );
+  }
   const grpc = getSharedGrpcClient(profile);
   await assertNodeGenesis(grpc, profile);
 
