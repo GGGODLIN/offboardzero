@@ -196,7 +196,11 @@ export function JudgeConsole({ receipt }: Props) {
             Full-layer offboarding &amp; ownership-handover circuit breaker for Concordium Trusted Agents —
             eliminating the{' '}
             <strong className="text-rose-300">
-              up to 61-minute theoretical ghost-session window ({ghostWindowLabel} observed in this run)
+              up to 61-minute theoretical ghost-session window (
+              {off.probes.postRevokeSameJwtWhoami.verdict === 'accepted'
+                ? `${ghostWindowLabel} observed in this run`
+                : `JWT validity window: ${ghostWindowLabel}`}
+              )
             </strong>{' '}
             across <span className="mono text-cyan-300">CIS-8</span>,{' '}
             <span className="mono text-cyan-300">CIS-8004</span>,{' '}
@@ -494,7 +498,9 @@ export function JudgeConsole({ receipt }: Props) {
             </div>
             <div className="mono mt-1.5 text-xs font-semibold text-amber-300">{formatUtc(off.jwtExpIso)}</div>
             <p className="mt-1 text-[11px] text-slate-500">
-              {ghostWindowLabel}: until T3, unmodified stateless AAuth resources still return HTTP 200.
+              {off.probes.postRevokeSameJwtWhoami.verdict === 'accepted'
+                ? `${ghostWindowLabel}: until T3, unmodified stateless AAuth resources still return HTTP 200.`
+                : `${ghostWindowLabel}: pre-revoke JWT expires at T3 (post-revoke whoami probe verdict: ${off.probes.postRevokeSameJwtWhoami.verdict}).`}
             </p>
           </div>
         </div>

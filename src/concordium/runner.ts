@@ -642,7 +642,7 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
   };
   const decodedPayloadCheck = inspectConcordiumX402Payload(fullPayload);
 
-  let x402TxReceipt: TxReceipt | null = null;
+  const x402ReceiptRef: { current: TxReceipt | null } = { current: null };
   const invoiceBDecision = await gate.settleInvoice(
     {
       invoice: postTransferInvoiceB,
@@ -713,7 +713,7 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
         }
 
         const urls = buildExplorerUrls(profile, txHash);
-        x402TxReceipt = {
+        x402ReceiptRef.current = {
           runId,
           step: 'X402_SPONSORED_SETTLEMENT',
           source: 'x402_facilitator',
@@ -744,7 +744,8 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
   if (invoiceBDecision.decision !== 'SETTLED_FINALIZED') {
     throw new Error(`Expected Invoice B SETTLED_FINALIZED, got ${invoiceBDecision.decision}: ${invoiceBDecision.explanation}`);
   }
-  if (!x402TxReceipt && invoiceBDecision.txHash) {
+  let x402TxReceipt = x402ReceiptRef.current;
+  if ((!x402TxReceipt || x402TxReceipt.txHash !== invoiceBDecision.txHash) && invoiceBDecision.txHash) {
     const fin = await waitForTxFinalized(grpc, invoiceBDecision.txHash, 30_000);
     if (!fin.finalized || fin.outcome !== 'success') {
       throw new Error(

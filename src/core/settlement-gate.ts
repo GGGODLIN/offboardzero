@@ -85,6 +85,7 @@ function validateReservedEntry(key: string, val: unknown, src: string): Reserved
     typeof r.status !== 'string' ||
     !VALID_RESERVATION_STATUSES.has(r.status as ReservedInvoiceEntry['status']) ||
     (r.txHash !== null && typeof r.txHash !== 'string') ||
+    (r.status === 'settled' && (typeof r.txHash !== 'string' || r.txHash.length === 0)) ||
     (r.expiryIso !== null && typeof r.expiryIso !== 'string') ||
     typeof r.updatedAt !== 'string'
   ) {
@@ -115,11 +116,11 @@ function parsePersistedState(raw: unknown, src: string): GatePersistedState {
     throw new Error(`Corrupt gate state (${src}): missing reservedInvoices map.`);
   }
 
-  const lifecycle: Record<string, BadgeLifecycleEntry> = {};
+  const lifecycle = Object.create(null) as Record<string, BadgeLifecycleEntry>;
   for (const [k, v] of Object.entries(rec.lifecycle as Record<string, unknown>)) {
     lifecycle[k] = validateLifecycleEntry(k, v, src);
   }
-  const reservedInvoices: Record<string, ReservedInvoiceEntry> = {};
+  const reservedInvoices = Object.create(null) as Record<string, ReservedInvoiceEntry>;
   for (const [k, v] of Object.entries(rec.reservedInvoices as Record<string, unknown>)) {
     reservedInvoices[k] = validateReservedEntry(k, v, src);
   }
@@ -180,11 +181,9 @@ export class InMemoryGateStateStore implements GateStateStore {
  */
 export class FileGateStateStore implements GateStateStore {
   private readonly filePath: string;
-  private readonly staleLockMs: number;
 
-  constructor(filePath: string, staleLockMs = 30_000) {
+  constructor(filePath: string) {
     this.filePath = filePath;
-    this.staleLockMs = staleLockMs;
   }
 
   public load(): GatePersistedState {
@@ -196,6 +195,22 @@ export class FileGateStateStore implements GateStateStore {
   }
 
   private tryCleanStaleLock(lockPath: string): void {
+    // Serialize stale-lock inspection + unlink behind a dedicated reclaim mutex so two
+    // contenders cannot both judge a dead lock stale and then unlink a newly acquired live lock.
+    const reclaimLockPath = `${lockPath}.reclaim`;
+    let rfd: number | null = null;
+    try {
+      rfd = openSync(reclaimLockPath, 'wx', 0o600);
+    } catch {
+      try {
+        const rst = statSync(reclaimLockPath);
+        if (Date.now() - rst.mtimeMs > 5_000) unlinkSync(reclaimLockPath);
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
     try {
       const st = statSync(lockPath);
       const ageMs = Date.now() - st.mtimeMs;
@@ -205,18 +220,25 @@ export class FileGateStateStore implements GateStateStore {
         // NEVER evict a lock owned by a currently alive PID regardless of lock age.
         if (typeof meta.pid === 'number') {
           canRemove = !isPidAlive(meta.pid);
-        } else if (ageMs > this.staleLockMs) {
+        } else if (ageMs > 2_000) {
           canRemove = true;
         }
       } catch {
-        // Corrupt/unreadable lock file older than staleLockMs is safe to clean up.
-        if (ageMs > this.staleLockMs) canRemove = true;
+        // Empty or corrupt lock file older than 2s is safe to clean up (fits within 5s acquire timeout).
+        if (ageMs > 2_000) canRemove = true;
       }
       if (canRemove) {
         unlinkSync(lockPath);
       }
     } catch {
       // Lock disappeared concurrently
+    } finally {
+      closeSync(rfd);
+      try {
+        unlinkSync(reclaimLockPath);
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -754,11 +776,11 @@ export class SponsoredSettlementGate {
           const exec = await executeSponsoredSettlement();
           if (exec.success && exec.txHash) {
             const finalTxHash = exec.txHash;
-            const settledTxHash = this.store.mutate((disk) => {
+            const settled = this.store.mutate((disk) => {
               const cur = ownGet(disk.reservedInvoices, invoice.invoiceId);
-              // Terminal `settled` record is immutable: never overwrite an already-settled txHash!
-              if (cur?.status === 'settled' && cur.txHash) {
-                return { result: cur.txHash };
+              // Terminal `settled` record is immutable: never overwrite an already-settled record!
+              if (cur?.status === 'settled') {
+                return { result: { txHash: cur.txHash, reusedExisting: cur.txHash !== finalTxHash } };
               }
               disk.reservedInvoices[invoice.invoiceId] = {
                 invoiceId: invoice.invoiceId,
@@ -768,7 +790,7 @@ export class SponsoredSettlementGate {
                 expiryIso: payloadCheck.expiryIso ?? null,
                 updatedAt: new Date().toISOString(),
               };
-              return { nextState: disk, result: finalTxHash };
+              return { nextState: disk, result: { txHash: finalTxHash, reusedExisting: false } };
             });
             return makeReceipt(
               'SETTLED_FINALIZED',
@@ -777,10 +799,10 @@ export class SponsoredSettlementGate {
                 ownerBeforeSettlement: agent.ownerAccount,
                 walletBeforeSettlement: agent.agentWallet,
                 custodyEpochBeforeSettlement: currentEpochBlock,
-                checkedAtBlockHeight: exec.blockHeight ?? h,
+                checkedAtBlockHeight: settled.reusedExisting ? null : (exec.blockHeight ?? h),
                 sponsorSignAttempted: true,
                 submitAttempted: true,
-                txHash: settledTxHash,
+                txHash: settled.txHash,
               },
             );
           }

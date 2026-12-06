@@ -682,9 +682,23 @@ describe('SponsoredSettlementGate persistence, safety, and reconciliation invari
       await gateA.setFreezeMode('9999', 'FROZEN_TRANSFERRING', 'Unrelated badge in Process A');
       const verifyGate = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-merge', new FileGateStateStore(mergeFile));
       expect(verifyGate.getLifecycleEntry(canonical)?.freezeMode).toBe('REVOKED_PERMANENT');
-      // Prototype property names like "constructor" must never appear as reserved invoices
+      // Prototype property names like "constructor" and "__proto__" round-trip safely without prototype pollution
       expect(verifyGate.getReservedInvoice('constructor')).toBeUndefined();
       expect(verifyGate.getLifecycleEntry('toString')).toBeUndefined();
+      const protoFile = join(dir, 'proto-key.json');
+      const protoGate1 = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-proto', new FileGateStateStore(protoFile));
+      const protoInv = makeInvoice({ invoiceId: '__proto__' });
+      const protoRes1 = await protoGate1.settleInvoice(
+        {
+          invoice: protoInv,
+          payloadCheck: makePayloadCheck(protoInv),
+          executeSponsoredSettlement: async () => ({ success: true, txHash: 'cc'.repeat(32), blockHeight: 201 }),
+        },
+        makeLookup(baseAgent),
+      );
+      expect(protoRes1.decision).toBe('SETTLED_FINALIZED');
+      const protoGate2 = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-proto', new FileGateStateStore(protoFile));
+      expect(protoGate2.getReservedInvoice('__proto__')?.txHash).toBe('cc'.repeat(32));
 
       // Terminal `settled` txHash is immutable even if another callback returns a different txHash
       const immFile = join(dir, 'imm-settled.json');
