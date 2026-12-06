@@ -4,6 +4,10 @@
 
 Built for the **Concordium × Encode Club: Trusted Agents Hackathon**.
 
+- **Live Zero-Wallet Judge Console**: [https://offboardzero.vercel.app](https://offboardzero.vercel.app)
+- **Demo Video (2m 53s)**: [https://youtu.be/1jYOPOH0mdQ](https://youtu.be/1jYOPOH0mdQ)
+- **Public Repository**: [https://github.com/GGGODLIN/offboardzero](https://github.com/GGGODLIN/offboardzero)
+
 ---
 
 ## The Real Problem OffboardZero Solves
