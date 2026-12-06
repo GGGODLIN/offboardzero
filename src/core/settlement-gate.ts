@@ -1,15 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import {
-  closeSync,
   existsSync,
+  linkSync,
   mkdirSync,
-  openSync,
   readFileSync,
   renameSync,
-  statSync,
   unlinkSync,
   writeFileSync,
-  writeSync,
 } from 'node:fs';
 import { dirname } from 'node:path';
 import type {
@@ -194,51 +191,82 @@ export class FileGateStateStore implements GateStateStore {
     return parsePersistedState(raw, this.filePath);
   }
 
-  private tryCleanStaleLock(lockPath: string): void {
-    // Serialize stale-lock inspection + unlink behind a dedicated reclaim mutex so two
-    // contenders cannot both judge a dead lock stale and then unlink a newly acquired live lock.
-    const reclaimLockPath = `${lockPath}.reclaim`;
-    let rfd: number | null = null;
+  /**
+   * Atomically creates a lock file containing complete `{ pid, token }` metadata from
+   * byte zero via temp-file + hard-link (`linkSync`), eliminating empty/partial lock files.
+   */
+  private tryCreateLockAtomic(lockPath: string, ownerToken: string): boolean {
+    const candPath = `${lockPath}.cand-${process.pid}-${ownerToken}`;
+    writeFileSync(candPath, JSON.stringify({ pid: process.pid, token: ownerToken, createdAtMs: Date.now() }), {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
     try {
-      rfd = openSync(reclaimLockPath, 'wx', 0o600);
+      linkSync(candPath, lockPath);
+      return true;
     } catch {
+      return false;
+    } finally {
       try {
-        const rst = statSync(reclaimLockPath);
-        if (Date.now() - rst.mtimeMs > 5_000) unlinkSync(reclaimLockPath);
+        unlinkSync(candPath);
       } catch {
         // ignore
+      }
+    }
+  }
+
+  private releaseLockIfOwned(lockPath: string, ownerToken: string): void {
+    try {
+      const current = JSON.parse(readFileSync(lockPath, 'utf8')) as { token?: unknown };
+      if (current.token === ownerToken) {
+        unlinkSync(lockPath);
+      }
+    } catch {
+      // Lock already removed or unreadable
+    }
+  }
+
+  private readLockPid(lockPath: string): { valid: boolean; pid: number | null } {
+    try {
+      const meta = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: unknown };
+      if (typeof meta.pid === 'number' && Number.isInteger(meta.pid) && meta.pid > 0) {
+        return { valid: true, pid: meta.pid };
+      }
+      return { valid: false, pid: null };
+    } catch {
+      return { valid: false, pid: null };
+    }
+  }
+
+  private tryCleanStaleLock(lockPath: string): void {
+    // Serialize stale-lock inspection + unlink behind a dedicated reclaim lock that ALSO
+    // never evicts a live PID and releases strictly by ownership token.
+    const reclaimLockPath = `${lockPath}.reclaim`;
+    const reclaimToken = randomUUID();
+    if (!this.tryCreateLockAtomic(reclaimLockPath, reclaimToken)) {
+      const existingReclaim = this.readLockPid(reclaimLockPath);
+      if (existingReclaim.valid && existingReclaim.pid !== null && !isPidAlive(existingReclaim.pid)) {
+        try {
+          unlinkSync(reclaimLockPath);
+        } catch {
+          // ignore
+        }
       }
       return;
     }
 
     try {
-      const st = statSync(lockPath);
-      const ageMs = Date.now() - st.mtimeMs;
-      let canRemove = false;
-      try {
-        const meta = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: unknown };
-        // NEVER evict a lock owned by a currently alive PID regardless of lock age.
-        if (typeof meta.pid === 'number') {
-          canRemove = !isPidAlive(meta.pid);
-        } else if (ageMs > 2_000) {
-          canRemove = true;
-        }
-      } catch {
-        // Empty or corrupt lock file older than 2s is safe to clean up (fits within 5s acquire timeout).
-        if (ageMs > 2_000) canRemove = true;
+      const info = this.readLockPid(lockPath);
+      // NEVER evict a lock owned by a currently alive PID.
+      if (info.valid && info.pid !== null && isPidAlive(info.pid)) {
+        return;
       }
-      if (canRemove) {
-        unlinkSync(lockPath);
-      }
+      // Dead PID or corrupted non-JSON lock file: safe to clean up inside exclusive reclaim mutex.
+      unlinkSync(lockPath);
     } catch {
       // Lock disappeared concurrently
     } finally {
-      closeSync(rfd);
-      try {
-        unlinkSync(reclaimLockPath);
-      } catch {
-        // ignore
-      }
+      this.releaseLockIfOwned(reclaimLockPath, reclaimToken);
     }
   }
 
@@ -247,32 +275,17 @@ export class FileGateStateStore implements GateStateStore {
     const lockPath = `${this.filePath}.lock`;
     const ownerToken = randomUUID();
     const deadline = Date.now() + 5_000;
-    let fd: number | null = null;
-    while (fd === null) {
-      try {
-        fd = openSync(lockPath, 'wx', 0o600);
-        writeSync(fd, JSON.stringify({ pid: process.pid, token: ownerToken, createdAtMs: Date.now() }));
-      } catch {
-        this.tryCleanStaleLock(lockPath);
-        if (Date.now() > deadline) {
-          throw new Error(`Timed out acquiring gate state file lock (${lockPath}).`);
-        }
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+    while (!this.tryCreateLockAtomic(lockPath, ownerToken)) {
+      this.tryCleanStaleLock(lockPath);
+      if (Date.now() > deadline) {
+        throw new Error(`Timed out acquiring gate state file lock (${lockPath}).`);
       }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
     }
     try {
       return fn();
     } finally {
-      closeSync(fd);
-      try {
-        // Only unlink if this process still owns the lock token.
-        const current = JSON.parse(readFileSync(lockPath, 'utf8')) as { token?: unknown };
-        if (current.token === ownerToken) {
-          unlinkSync(lockPath);
-        }
-      } catch {
-        // Lock already removed or unreadable
-      }
+      this.releaseLockIfOwned(lockPath, ownerToken);
     }
   }
 
@@ -485,15 +498,19 @@ export class SponsoredSettlementGate {
           );
         }
         if (outcome.resolution === 'finalized_success') {
-          if (rec.txHash && rec.txHash !== outcome.txHash) {
+          const cleanTxHash = typeof outcome.txHash === 'string' ? outcome.txHash.trim() : '';
+          if (cleanTxHash.length === 0) {
+            throw new Error(`Cannot reconcile invoice ${invoiceId} as settled: txHash must be a non-empty string.`);
+          }
+          if (rec.txHash && rec.txHash !== cleanTxHash) {
             throw new Error(
-              `Cannot reconcile invoice ${invoiceId} with mismatched txHash (${outcome.txHash} != recorded ${rec.txHash}).`,
+              `Cannot reconcile invoice ${invoiceId} with mismatched txHash (${cleanTxHash} != recorded ${rec.txHash}).`,
             );
           }
           const updated: ReservedInvoiceEntry = {
             ...rec,
             status: 'settled',
-            txHash: outcome.txHash,
+            txHash: cleanTxHash,
             updatedAt: new Date().toISOString(),
           };
           disk.reservedInvoices[invoiceId] = updated;

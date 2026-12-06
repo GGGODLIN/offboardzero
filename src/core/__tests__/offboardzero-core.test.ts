@@ -700,6 +700,28 @@ describe('SponsoredSettlementGate persistence, safety, and reconciliation invari
       const protoGate2 = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-proto', new FileGateStateStore(protoFile));
       expect(protoGate2.getReservedInvoice('__proto__')?.txHash).toBe('cc'.repeat(32));
 
+      // Reject empty txHash on reconcilePendingInvoice(finalized_success) so load() can never be corrupted
+      const emptyHashFile = join(dir, 'empty-hash.json');
+      const emptyGate = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-empty', new FileGateStateStore(emptyHashFile));
+      const emptyInv = makeInvoice({ invoiceId: 'inv-empty-hash' });
+      await emptyGate.settleInvoice(
+        {
+          invoice: emptyInv,
+          payloadCheck: makePayloadCheck(emptyInv),
+          executeSponsoredSettlement: async () => {
+            throw new Error('simulated crash before txHash');
+          },
+        },
+        makeLookup(baseAgent),
+      );
+      await expect(
+        emptyGate.reconcilePendingInvoice('inv-empty-hash', { resolution: 'finalized_success', txHash: '   ' }),
+      ).rejects.toThrow(/non-empty string/i);
+      // State file must remain loadable after rejected empty-hash reconciliation
+      expect(new FileGateStateStore(emptyHashFile).load().reservedInvoices['inv-empty-hash']?.status).toBe(
+        'pending_reconcile',
+      );
+
       // Terminal `settled` txHash is immutable even if another callback returns a different txHash
       const immFile = join(dir, 'imm-settled.json');
       const immGateA = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-imm', new FileGateStateStore(immFile));
