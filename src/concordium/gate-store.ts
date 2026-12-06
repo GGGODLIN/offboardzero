@@ -155,8 +155,8 @@ export class FileGateStateStore implements GateStateStore {
           const validated = parsePersistedGateState(nextState, this.dbPath);
           db.prepare('UPDATE gate_state SET payload = ? WHERE id = 1').run(JSON.stringify(validated));
         }
-        db.exec('COMMIT;');
         tightenPermissions(this.dbPath);
+        db.exec('COMMIT;');
         return result;
       } catch (err) {
         try {
