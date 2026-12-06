@@ -115,7 +115,10 @@ export async function reconcileRunState(opts: {
       continue;
     }
     if (fin.finalized && fin.outcome === 'failed') {
-      await gate.reconcilePendingInvoice(rec.invoiceId, { resolution: 'confirmed_failed_or_expired' });
+      await gate.reconcilePendingInvoice(rec.invoiceId, {
+        resolution: 'confirmed_failed_or_expired',
+        expectedTxHash: rec.txHash,
+      });
       reconciled.push({ invoiceId: rec.invoiceId, action: 'released_confirmed_failed', txHash: rec.txHash });
       continue;
     }
@@ -125,7 +128,10 @@ export async function reconcileRunState(opts: {
       continue;
     }
     if (fin.chainStatus === 'absent' && rec.expiryIso && Date.now() > Date.parse(rec.expiryIso) + 60_000) {
-      await gate.reconcilePendingInvoice(rec.invoiceId, { resolution: 'confirmed_failed_or_expired' });
+      await gate.reconcilePendingInvoice(rec.invoiceId, {
+        resolution: 'confirmed_failed_or_expired',
+        expectedTxHash: rec.txHash,
+      });
       reconciled.push({ invoiceId: rec.invoiceId, action: 'released_confirmed_absent_and_expired', txHash: rec.txHash });
     } else {
       reconciled.push({ invoiceId: rec.invoiceId, action: 'kept_pending_until_finality_or_absent_expiry', txHash: rec.txHash });
@@ -554,6 +560,10 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
     agentPostTransfer?.custodyEpoch.state === 'transferred'
       ? agentPostTransfer.custodyEpoch.lastTransferBlockHeight
       : transferAToBTx.blockHeight;
+  const custodyEpochEventId =
+    agentPostTransfer?.custodyEpoch.state === 'transferred'
+      ? (agentPostTransfer.custodyEpoch.lastTransferEventId ?? null)
+      : null;
 
   // Lift transfer hold now that ownership + new wallet are finalized on-chain
   await gate.setFreezeMode(transferTokenId, 'ACTIVE', 'Ownership handover finalized and verified');
@@ -592,6 +602,7 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
     ownerAtAcceptance: ownerB.address,
     agentWalletAtAcceptance: ownerB.address,
     custodyEpochTransferBlock,
+    custodyEpochEventId,
     acceptedAtBlockHeight: setWalletBTx.blockHeight,
     acceptedAt: new Date().toISOString(),
     status: 'open',
@@ -735,6 +746,11 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
   }
   if (!x402TxReceipt && invoiceBDecision.txHash) {
     const fin = await waitForTxFinalized(grpc, invoiceBDecision.txHash, 30_000);
+    if (!fin.finalized || fin.outcome !== 'success') {
+      throw new Error(
+        `Previously settled tx ${invoiceBDecision.txHash} did not verify as finalized success (${fin.chainStatus}/${fin.outcome}).`,
+      );
+    }
     const urls = buildExplorerUrls(profile, invoiceBDecision.txHash);
     x402TxReceipt = {
       runId,
@@ -745,16 +761,16 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
       sender: ownerA.address,
       sponsor: sponsor.address,
       txHash: invoiceBDecision.txHash,
-      submittedAt: invoiceBDecision.killListCheckedAt,
-      chainStatus: fin.finalized ? 'finalized' : 'timeout_unknown',
-      executionOutcome: fin.outcome,
-      rejectReason: fin.rejectReason,
+      submittedAt: postTransferInvoiceB.acceptedAt,
+      chainStatus: 'finalized',
+      executionOutcome: 'success',
+      rejectReason: null,
       blockHash: fin.blockHash,
       blockHeight: fin.blockHeight,
       observedAt: new Date().toISOString(),
       explorerUrl: urls.explorerUrl,
       ccdscanUrl: urls.ccdscanUrl,
-      readbackConfirmed: fin.finalized && fin.outcome === 'success',
+      readbackConfirmed: true,
       readbackDetail: `Reconstructed finalized x402 V1 settlement (${invoiceBDecision.txHash.slice(0, 12)}...)`,
     };
   }

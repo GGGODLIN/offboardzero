@@ -626,12 +626,59 @@ describe('SponsoredSettlementGate persistence, safety, and reconciliation invari
       );
       expect(() => new FileGateStateStore(nullEntryPath).load()).toThrow(/must be an object/i);
 
+      // Concurrent dual-gate race on same file: ONLY 1 of 2 gates may reserve & execute sponsor callback!
+      const raceFile = join(dir, 'dual-race.json');
+      const g1 = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-race', new FileGateStateStore(raceFile));
+      const g2 = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-race', new FileGateStateStore(raceFile));
+      const raceInv = makeInvoice({ invoiceId: 'inv-dual-race' });
+      let dualCalls = 0;
+      const slowLookup: ChainStateLookup = {
+        readBadgeState: async () => {
+          await new Promise((r) => setTimeout(r, 10));
+          return { ok: true, agent: baseAgent, observedBlockHeight: 120 };
+        },
+      };
+      const [res1, res2] = await Promise.all([
+        g1.settleInvoice(
+          {
+            invoice: raceInv,
+            payloadCheck: makePayloadCheck(raceInv),
+            executeSponsoredSettlement: async () => {
+              dualCalls += 1;
+              await new Promise((r) => setTimeout(r, 15));
+              return { success: true, txHash: 'aa'.repeat(32), blockHeight: 125 };
+            },
+          },
+          slowLookup,
+        ),
+        g2.settleInvoice(
+          {
+            invoice: raceInv,
+            payloadCheck: makePayloadCheck(raceInv),
+            executeSponsoredSettlement: async () => {
+              dualCalls += 1;
+              await new Promise((r) => setTimeout(r, 15));
+              return { success: true, txHash: 'bb'.repeat(32), blockHeight: 126 };
+            },
+          },
+          slowLookup,
+        ),
+      ]);
+      expect(dualCalls).toBe(1);
+      expect([res1.decision, res2.decision].sort()).toEqual(['PENDING_RECONCILE', 'SETTLED_FINALIZED']);
+
+      // Stale `.lock` left by a crashed dead PID recovers cleanly without deadlocking
+      const staleFile = join(dir, 'stale-lock.json');
+      writeFileSync(`${staleFile}.lock`, JSON.stringify({ pid: 99999999, createdAtMs: Date.now() - 60_000 }), 'utf8');
+      const recoveredGate = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-recover', new FileGateStateStore(staleFile));
+      const entry = await recoveredGate.setFreezeMode('1814', 'FROZEN_OFFBOARDING', 'Recovered from dead-PID lock');
+      expect(entry.freezeMode).toBe('FROZEN_OFFBOARDING');
+
       // Concurrent writer monotonic merge: gateA cannot clobber gateB's newly written REVOKED_PERMANENT
       const mergeFile = join(dir, 'merge.json');
       const gateA = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-merge', new FileGateStateStore(mergeFile));
       const gateB = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-merge', new FileGateStateStore(mergeFile));
       await gateB.setFreezeMode('1814', 'REVOKED_PERMANENT', 'Emergency kill by Process B');
-      // gateA reconciles an unrelated invoice — REVOKED_PERMANENT from Process B MUST remain on disk!
       await gateA.setFreezeMode('9999', 'FROZEN_TRANSFERRING', 'Unrelated badge in Process A');
       const verifyGate = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-merge', new FileGateStateStore(mergeFile));
       expect(verifyGate.getLifecycleEntry(canonical)?.freezeMode).toBe('REVOKED_PERMANENT');

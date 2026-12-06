@@ -46,6 +46,25 @@ const VALID_DECISIONS = new Set<SettlementDecisionCode>([
   'BLOCKED_CHAIN_UNCONFIRMED',
   'PENDING_RECONCILE',
 ]);
+const VALID_TX_SOURCES = new Set<TxReceipt['source']>(['concordium_grpc', 'x402_facilitator']);
+const VALID_ENFORCEMENT_POINTS = new Set<SettlementDecisionReceipt['enforcementPoint']>(['sponsored_settlement_gate']);
+const VALID_REFUSED_REASONS = new Set([
+  'malformed_token',
+  'malformed_claim',
+  'network_mismatch',
+  'contract_mismatch',
+  'missing_cnf',
+  'badge_not_found',
+  'badge_not_active',
+  'owner_mismatch',
+  'key_not_bound',
+  'key_binding_revoked',
+  'key_owner_mismatch',
+  'badge_key_mismatch',
+  'namespace_not_allowed',
+  'unsupported_key_type',
+]);
+const VALID_NOT_CONFIRMED_REASONS = new Set(['chain_unavailable', 'chain_error', 'node_network_mismatch']);
 const VALID_INVOICE_STATUSES = new Set<NonNullable<InvoiceSnapshot['status']>>([
   'open',
   'halted',
@@ -97,7 +116,7 @@ function projectTxReceipt(raw: unknown, label: string): TxReceipt {
   return {
     runId: reqStr(raw.runId, `${label}.runId`),
     step: reqEnum(raw.step, VALID_TX_STEPS, `${label}.step`),
-    source: raw.source === 'x402_facilitator' ? 'x402_facilitator' : 'concordium_grpc',
+    source: reqEnum(raw.source, VALID_TX_SOURCES, `${label}.source`),
     networkGenesis: reqStr(raw.networkGenesis, `${label}.networkGenesis`),
     rpcEndpoint: reqStr(raw.rpcEndpoint, `${label}.rpcEndpoint`),
     sender: reqStr(raw.sender, `${label}.sender`),
@@ -164,7 +183,10 @@ function projectChainVerifyResult(raw: unknown, label: string): VerifyConcordium
   if (st === 'refused') {
     return {
       status: 'refused',
-      reason: reqStr(raw.reason, `${label}.reason`) as Extract<VerifyConcordiumResult, { status: 'refused' }>['reason'],
+      reason: reqEnum(raw.reason, VALID_REFUSED_REASONS, `${label}.reason`) as Extract<
+        VerifyConcordiumResult,
+        { status: 'refused' }
+      >['reason'],
       detail: typeof raw.detail === 'string' ? raw.detail : '',
       observedBlockHeight: nullableNum(raw.observedBlockHeight),
     };
@@ -172,7 +194,10 @@ function projectChainVerifyResult(raw: unknown, label: string): VerifyConcordium
   if (st === 'not_confirmed') {
     return {
       status: 'not_confirmed',
-      reason: reqStr(raw.reason, `${label}.reason`) as Extract<VerifyConcordiumResult, { status: 'not_confirmed' }>['reason'],
+      reason: reqEnum(raw.reason, VALID_NOT_CONFIRMED_REASONS, `${label}.reason`) as Extract<
+        VerifyConcordiumResult,
+        { status: 'not_confirmed' }
+      >['reason'],
       detail: typeof raw.detail === 'string' ? raw.detail : '',
       expectedNetwork: reqStr(raw.expectedNetwork, `${label}.expectedNetwork`),
       observedGenesis: nullableStr(raw.observedGenesis),
@@ -208,7 +233,7 @@ function projectDecision(raw: unknown, label: string): SettlementDecisionReceipt
     invoiceId: reqStr(raw.invoiceId, `${label}.invoiceId`),
     invoiceVersion: typeof raw.invoiceVersion === 'number' ? raw.invoiceVersion : 1,
     canonicalBadgeId: reqStr(raw.canonicalBadgeId, `${label}.canonicalBadgeId`),
-    enforcementPoint: 'sponsored_settlement_gate',
+    enforcementPoint: reqEnum(raw.enforcementPoint, VALID_ENFORCEMENT_POINTS, `${label}.enforcementPoint`),
     killListCheckedAt: reqStr(raw.killListCheckedAt, `${label}.killListCheckedAt`),
     decision: reqEnum(raw.decision, VALID_DECISIONS, `${label}.decision`),
     explanation: typeof raw.explanation === 'string' ? raw.explanation : '',

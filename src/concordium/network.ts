@@ -177,7 +177,15 @@ function extractContractUpdates(summary: unknown): {
       }
     }
     const addr = evRec.address && typeof evRec.address === 'object' ? (evRec.address as Record<string, unknown>) : null;
-    const receiveName = typeof evRec.receiveName === 'string' ? evRec.receiveName : '';
+    const rawReceive = evRec.receiveName;
+    const receiveName =
+      typeof rawReceive === 'string'
+        ? rawReceive
+        : rawReceive && typeof rawReceive === 'object' && 'value' in rawReceive && typeof (rawReceive as { value?: unknown }).value === 'string'
+          ? (rawReceive as { value: string }).value
+          : rawReceive !== null && rawReceive !== undefined && typeof (rawReceive as { toString?: () => string }).toString === 'function'
+            ? String(rawReceive)
+            : '';
     if (addr && addr.index !== undefined && receiveName) {
       updatedContracts.push({
         contractIndex: Number(addr.index),
@@ -206,7 +214,9 @@ export async function readTxFinality(
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (/NOT_FOUND/i.test(msg)) {
+    const errCode =
+      err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+    if (errCode === 'NOT_FOUND' || /NOT_FOUND|transaction not found/i.test(msg)) {
       return {
         chainStatus: 'absent',
         finalized: false,

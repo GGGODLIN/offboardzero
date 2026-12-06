@@ -126,7 +126,12 @@ export async function enrollAauthAgent(opts: {
   let body: EnrollResponseBody = {};
   let bodyReadFailed = false;
   try {
-    body = (await res.json()) as EnrollResponseBody;
+    const parsed: unknown = await res.json();
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      body = parsed as EnrollResponseBody;
+    } else {
+      bodyReadFailed = true;
+    }
   } catch {
     bodyReadFailed = true;
     body = {};

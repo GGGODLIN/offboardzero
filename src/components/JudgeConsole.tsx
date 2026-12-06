@@ -340,13 +340,23 @@ export function JudgeConsole({ receipt }: Props) {
             </div>
 
             <p className="mt-3 text-sm leading-relaxed text-slate-300">
-              Even after both <span className="mono text-slate-100">CIS-8</span> and{' '}
-              <span className="mono text-slate-100">CIS-8004</span> are finalized{' '}
-              <span className="mono text-rose-300">Revoked</span> on Concordium Testnet, replaying the exact
-              pre-revoke <span className="mono text-slate-100">aa-agent+jwt</span> to{' '}
-              <span className="mono text-cyan-300">{receipt.whoamiUrl}</span> still succeeds because stateless
-              JWTs remain valid until <span className="mono text-amber-300">exp</span> (~1 hour) and upstream
-              issuer lookups cache for <span className="mono text-amber-300">60s</span>.
+              {off.probes.postRevokeSameJwtWhoami.verdict === 'accepted' ? (
+                <>
+                  Even after both <span className="mono text-slate-100">CIS-8</span> and{' '}
+                  <span className="mono text-slate-100">CIS-8004</span> are finalized{' '}
+                  <span className="mono text-rose-300">Revoked</span> on Concordium Testnet, replaying the exact
+                  pre-revoke <span className="mono text-slate-100">aa-agent+jwt</span> to{' '}
+                  <span className="mono text-cyan-300">{receipt.whoamiUrl}</span> still succeeds because stateless
+                  JWTs remain valid until <span className="mono text-amber-300">exp</span> (~1 hour) and upstream
+                  issuer lookups cache for <span className="mono text-amber-300">60s</span>.
+                </>
+              ) : (
+                <>
+                  Post-revoke probe to <span className="mono text-cyan-300">{receipt.whoamiUrl}</span> returned verdict{' '}
+                  <span className="mono text-amber-300">{off.probes.postRevokeSameJwtWhoami.verdict}</span> (HTTP{' '}
+                  {off.probes.postRevokeSameJwtWhoami.httpStatus ?? 'N/A'}).
+                </>
+              )}
             </p>
 
             <div className="mono mt-4 space-y-2 rounded-xl border border-slate-800/90 bg-slate-950/80 p-3.5 text-xs">
@@ -416,8 +426,8 @@ export function JudgeConsole({ receipt }: Props) {
                 <div>
                   <div className="font-semibold text-slate-100">3. x402 Sponsored Settlement Gate</div>
                   <div className="mono text-[11px] text-slate-400">
-                    Frozen at {formatUtc(off.sponsorBlockReceipt.killListCheckedAt)} (before CIS-8 revoke broadcast{' '}
-                    {formatUtc(off.transactions.cis8Revoke.submittedAt)}) · sponsorSignAttempted=
+                    Kill-list check blocked at {formatUtc(off.sponsorBlockReceipt.killListCheckedAt)} (before CIS-8
+                    revoke broadcast {formatUtc(off.transactions.cis8Revoke.submittedAt)}) · sponsorSignAttempted=
                     {String(off.sponsorBlockReceipt.sponsorSignAttempted)}
                   </div>
                 </div>
