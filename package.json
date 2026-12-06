@@ -1,0 +1,41 @@
+{
+  "name": "offboardzero",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "next dev --port 3048",
+    "build": "next build",
+    "start": "next start --port 3048",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "cli:demo": "tsx src/cli/index.ts run-testnet-demo",
+    "cli:diagnose": "tsx src/cli/index.ts diagnose"
+  },
+  "dependencies": {
+    "@aauth/agent": "^4.1.1",
+    "@concordium/web-sdk": "12.1.0",
+    "@hellocoop/httpsig": "^2.7.1",
+    "@x402/concordium": "2.32.0",
+    "@x402/core": "2.32.0",
+    "lucide-react": "^0.511.0",
+    "next": "^15.5.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.1.0",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "eslint": "^9.26.0",
+    "eslint-config-next": "^15.5.0",
+    "prettier": "^3.5.3",
+    "tailwindcss": "^4.1.0",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.3"
+  }
+}

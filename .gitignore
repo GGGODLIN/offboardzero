@@ -1,0 +1,15 @@
+node_modules/
+.next/
+out/
+dist/
+.vercel/
+.scratch/
+.env
+.env.local
+.env.*.local
+keys/
+*.jwk
+*.export
+coverage/
+*.tsbuildinfo
+next-env.d.ts
