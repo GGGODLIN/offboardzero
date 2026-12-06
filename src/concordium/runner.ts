@@ -8,7 +8,6 @@ import { ExactConcordiumScheme as ClientExactScheme } from '@x402/concordium/exa
 import { ExactConcordiumScheme as FacilitatorExactScheme } from '@x402/concordium/exact/facilitator';
 import type { PaymentPayload, PaymentRequirements } from '@x402/core/types';
 import {
-  FileGateStateStore,
   SponsoredSettlementGate,
   TESTNET_PROFILE,
   buildCanonicalBadgeId,
@@ -21,6 +20,7 @@ import {
   type RunReceipt,
   type TxReceipt,
 } from '../core';
+import { FileGateStateStore } from './gate-store';
 import {
   enrollAauthAgent,
   runDirectChainVerifyProbe,
@@ -93,7 +93,7 @@ export async function reconcileRunState(opts: {
 }): Promise<{ runId: string; reconciled: Array<{ invoiceId: string; action: string; txHash: string | null }> }> {
   const profile = TESTNET_PROFILE;
   const stateDir = opts.stateDir ?? process.env.OFFBOARDZERO_STATE_DIR ?? resolve(process.cwd(), '.scratch', 'offboardzero', 'state');
-  const gateStatePath = join(stateDir, `${opts.runId}-gate-state.json`);
+  const gateStatePath = join(stateDir, `${opts.runId}-gate-state.sqlite`);
   const grpc = getSharedGrpcClient(profile);
   await assertNodeGenesis(grpc, profile);
 
@@ -146,7 +146,7 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
   const { ownerA, ownerB, sponsor } = loadDisposableTestnetAccounts();
 
   const stateDir = process.env.OFFBOARDZERO_STATE_DIR ?? resolve(process.cwd(), '.scratch', 'offboardzero', 'state');
-  const gateStatePath = join(stateDir, `${runId}-gate-state.json`);
+  const gateStatePath = join(stateDir, `${runId}-gate-state.sqlite`);
   const operationLogPath = join(stateDir, `${runId}-oplog.jsonl`);
 
   const grpc = getSharedGrpcClient(profile);

@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import {
-  FileGateStateStore,
   MAINNET_PROFILE,
   SponsoredSettlementGate,
   TESTNET_PROFILE,
@@ -27,6 +28,7 @@ import {
   type TxReceipt,
 } from '../index';
 import { classifyReenrollOutcome, parseRetryAfterSeconds } from '../../concordium/aauth-client';
+import { FileGateStateStore } from '../../concordium/gate-store';
 import { inspectConcordiumX402Payload } from '../../concordium/x402-inspect';
 import { parseAndProjectRunReceipt } from '../../lib/receipt-loader';
 
@@ -613,21 +615,38 @@ describe('SponsoredSettlementGate persistence, safety, and reconciliation invari
       expect(reassignedInvoice.reassignedFromInvoiceId).toBe('inv-halted-orig');
       expect(reassignedInvoice.payTo).toBe(OWNER_B);
 
-      // Corrupt existing state file (missing map OR null entry) throws instead of silently wiping terminal freezes
-      const corruptPath = join(dir, 'corrupt.json');
-      writeFileSync(corruptPath, JSON.stringify({ schemaVersion: '1.0.0', lifecycle: {} }), 'utf8');
+      // Corrupt existing SQLite state (missing map OR null entry OR non-DB garbage) throws instead of wiping freezes
+      const corruptPath = join(dir, 'corrupt.sqlite');
+      const corruptDb = new DatabaseSync(corruptPath);
+      corruptDb.exec('CREATE TABLE gate_state (id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL);');
+      corruptDb.prepare('INSERT INTO gate_state (id, payload) VALUES (1, ?)').run(
+        JSON.stringify({ schemaVersion: '1.0.0', lifecycle: {} }),
+      );
+      corruptDb.close();
       expect(() => new FileGateStateStore(corruptPath).load()).toThrow(/missing reservedInvoices/i);
 
-      const nullEntryPath = join(dir, 'corrupt-null.json');
-      writeFileSync(
-        nullEntryPath,
+      const nullEntryPath = join(dir, 'corrupt-null.sqlite');
+      const nullDb = new DatabaseSync(nullEntryPath);
+      nullDb.exec('CREATE TABLE gate_state (id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL);');
+      nullDb.prepare('INSERT INTO gate_state (id, payload) VALUES (1, ?)').run(
         JSON.stringify({ schemaVersion: '1.0.0', lifecycle: {}, reservedInvoices: { 'inv-x': null } }),
-        'utf8',
       );
+      nullDb.close();
       expect(() => new FileGateStateStore(nullEntryPath).load()).toThrow(/must be an object/i);
 
-      // Concurrent dual-gate race on same file: ONLY 1 of 2 gates may reserve & execute sponsor callback!
-      const raceFile = join(dir, 'dual-race.json');
+      const garbagePath = join(dir, 'garbage.sqlite');
+      writeFileSync(garbagePath, 'not-a-sqlite-database', 'utf8');
+      expect(() => new FileGateStateStore(garbagePath).load()).toThrow();
+
+      // Long 210-byte filename works cleanly without ENAMETOOLONG
+      const longFile = join(dir, `${'a'.repeat(200)}.sqlite`);
+      const longGate = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-long', new FileGateStateStore(longFile));
+      expect((await longGate.setFreezeMode('1814', 'FROZEN_OFFBOARDING', 'Long path ok')).freezeMode).toBe(
+        'FROZEN_OFFBOARDING',
+      );
+
+      // Concurrent dual-gate race on same SQLite DB: ONLY 1 of 2 gates may reserve & execute sponsor callback!
+      const raceFile = join(dir, 'dual-race.sqlite');
       const g1 = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-race', new FileGateStateStore(raceFile));
       const g2 = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-race', new FileGateStateStore(raceFile));
       const raceInv = makeInvoice({ invoiceId: 'inv-dual-race' });
@@ -667,15 +686,49 @@ describe('SponsoredSettlementGate persistence, safety, and reconciliation invari
       expect(dualCalls).toBe(1);
       expect([res1.decision, res2.decision].sort()).toEqual(['PENDING_RECONCILE', 'SETTLED_FINALIZED']);
 
-      // Stale `.lock` left by a crashed dead PID recovers cleanly without deadlocking
-      const staleFile = join(dir, 'stale-lock.json');
-      writeFileSync(`${staleFile}.lock`, JSON.stringify({ pid: 99999999, createdAtMs: Date.now() - 60_000 }), 'utf8');
-      const recoveredGate = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-recover', new FileGateStateStore(staleFile));
-      const entry = await recoveredGate.setFreezeMode('1814', 'FROZEN_OFFBOARDING', 'Recovered from dead-PID lock');
-      expect(entry.freezeMode).toBe('FROZEN_OFFBOARDING');
+      // Real multi-process contention: two separate OS processes racing on the same SQLite state store
+      const mpFile = join(dir, 'multiprocess.sqlite');
+      const workerScript = `
+        import { DatabaseSync } from 'node:sqlite';
+        const dbPath = process.env.MP_DB;
+        const badgeKey = process.env.MP_KEY;
+        const db = new DatabaseSync(dbPath);
+        db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;');
+        db.exec('CREATE TABLE IF NOT EXISTS gate_state (id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL);');
+        db.exec('BEGIN IMMEDIATE;');
+        const row = db.prepare('SELECT payload FROM gate_state WHERE id = 1').get();
+        const state = row ? JSON.parse(row.payload) : { schemaVersion: '1.0.0', lifecycle: {}, reservedInvoices: {} };
+        state.lifecycle[badgeKey] = {
+          canonicalBadgeId: badgeKey,
+          tokenId: badgeKey.split(':').pop(),
+          network: 'testnet',
+          freezeMode: 'REVOKED_PERMANENT',
+          reason: 'mp-worker',
+          updatedAt: new Date().toISOString()
+        };
+        db.prepare('INSERT INTO gate_state (id, payload) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload').run(JSON.stringify(state));
+        db.exec('COMMIT;');
+        db.close();
+      `;
+      const runChild = (badgeKey: string) =>
+        new Promise<number>((resolveCode, rejectErr) => {
+          const child = spawn(process.execPath, ['--input-type=module', '-e', workerScript], {
+            env: { ...process.env, MP_DB: mpFile, MP_KEY: badgeKey },
+            stdio: 'ignore',
+          });
+          child.on('error', rejectErr);
+          child.on('exit', (code) => resolveCode(code ?? 1));
+        });
+      const k1 = buildCanonicalBadgeId(TESTNET_PROFILE.genesisHash, TESTNET_PROFILE.cis8004, '2001');
+      const k2 = buildCanonicalBadgeId(TESTNET_PROFILE.genesisHash, TESTNET_PROFILE.cis8004, '2002');
+      const [c1, c2] = await Promise.all([runChild(k1), runChild(k2)]);
+      expect([c1, c2]).toEqual([0, 0]);
+      const mpLoaded = new FileGateStateStore(mpFile).load();
+      expect(mpLoaded.lifecycle[k1]?.freezeMode).toBe('REVOKED_PERMANENT');
+      expect(mpLoaded.lifecycle[k2]?.freezeMode).toBe('REVOKED_PERMANENT');
 
       // Concurrent writer monotonic merge: gateA cannot clobber gateB's newly written REVOKED_PERMANENT
-      const mergeFile = join(dir, 'merge.json');
+      const mergeFile = join(dir, 'merge.sqlite');
       const gateA = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-merge', new FileGateStateStore(mergeFile));
       const gateB = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-merge', new FileGateStateStore(mergeFile));
       await gateB.setFreezeMode('1814', 'REVOKED_PERMANENT', 'Emergency kill by Process B');
@@ -685,7 +738,7 @@ describe('SponsoredSettlementGate persistence, safety, and reconciliation invari
       // Prototype property names like "constructor" and "__proto__" round-trip safely without prototype pollution
       expect(verifyGate.getReservedInvoice('constructor')).toBeUndefined();
       expect(verifyGate.getLifecycleEntry('toString')).toBeUndefined();
-      const protoFile = join(dir, 'proto-key.json');
+      const protoFile = join(dir, 'proto-key.sqlite');
       const protoGate1 = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-proto', new FileGateStateStore(protoFile));
       const protoInv = makeInvoice({ invoiceId: '__proto__' });
       const protoRes1 = await protoGate1.settleInvoice(
@@ -700,8 +753,8 @@ describe('SponsoredSettlementGate persistence, safety, and reconciliation invari
       const protoGate2 = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-proto', new FileGateStateStore(protoFile));
       expect(protoGate2.getReservedInvoice('__proto__')?.txHash).toBe('cc'.repeat(32));
 
-      // Reject empty txHash on reconcilePendingInvoice(finalized_success) so load() can never be corrupted
-      const emptyHashFile = join(dir, 'empty-hash.json');
+      // Reject both '' and '   ' empty txHash on reconcilePendingInvoice(finalized_success) so load() can never be corrupted
+      const emptyHashFile = join(dir, 'empty-hash.sqlite');
       const emptyGate = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-empty', new FileGateStateStore(emptyHashFile));
       const emptyInv = makeInvoice({ invoiceId: 'inv-empty-hash' });
       await emptyGate.settleInvoice(
@@ -715,9 +768,11 @@ describe('SponsoredSettlementGate persistence, safety, and reconciliation invari
         makeLookup(baseAgent),
       );
       await expect(
+        emptyGate.reconcilePendingInvoice('inv-empty-hash', { resolution: 'finalized_success', txHash: '' }),
+      ).rejects.toThrow(/non-empty string/i);
+      await expect(
         emptyGate.reconcilePendingInvoice('inv-empty-hash', { resolution: 'finalized_success', txHash: '   ' }),
       ).rejects.toThrow(/non-empty string/i);
-      // State file must remain loadable after rejected empty-hash reconciliation
       expect(new FileGateStateStore(emptyHashFile).load().reservedInvoices['inv-empty-hash']?.status).toBe(
         'pending_reconcile',
       );

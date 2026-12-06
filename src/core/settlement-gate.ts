@@ -1,14 +1,3 @@
-import { randomUUID } from 'node:crypto';
-import {
-  existsSync,
-  linkSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-} from 'node:fs';
-import { dirname } from 'node:path';
 import type {
   BadgeLifecycleEntry,
   FreezeMode,
@@ -82,7 +71,7 @@ function validateReservedEntry(key: string, val: unknown, src: string): Reserved
     typeof r.status !== 'string' ||
     !VALID_RESERVATION_STATUSES.has(r.status as ReservedInvoiceEntry['status']) ||
     (r.txHash !== null && typeof r.txHash !== 'string') ||
-    (r.status === 'settled' && (typeof r.txHash !== 'string' || r.txHash.length === 0)) ||
+    (r.status === 'settled' && (typeof r.txHash !== 'string' || r.txHash.trim().length === 0)) ||
     (r.expiryIso !== null && typeof r.expiryIso !== 'string') ||
     typeof r.updatedAt !== 'string'
   ) {
@@ -98,7 +87,11 @@ function validateReservedEntry(key: string, val: unknown, src: string): Reserved
   };
 }
 
-function parsePersistedState(raw: unknown, src: string): GatePersistedState {
+/**
+ * Validates and materializes persisted gate state into null-prototype dictionaries
+ * so prototype keys (`__proto__`, `constructor`, `toString`) round-trip safely.
+ */
+export function parsePersistedGateState(raw: unknown, src: string): GatePersistedState {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error(`Corrupt gate state (${src}): expected JSON object.`);
   }
@@ -138,23 +131,11 @@ function ownGet<T>(map: Record<string, T>, key: string): T | undefined {
   return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined;
 }
 
-function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
-    // EPERM means process exists but belongs to another user; ESRCH means dead.
-    return code === 'EPERM';
-  }
-}
-
 export class InMemoryGateStateStore implements GateStateStore {
   private snapshot: GatePersistedState = {
     schemaVersion: '1.0.0',
-    lifecycle: {},
-    reservedInvoices: {},
+    lifecycle: Object.create(null) as Record<string, BadgeLifecycleEntry>,
+    reservedInvoices: Object.create(null) as Record<string, ReservedInvoiceEntry>,
   };
 
   public load(): GatePersistedState {
@@ -164,142 +145,9 @@ export class InMemoryGateStateStore implements GateStateStore {
   public mutate<T>(fn: (disk: GatePersistedState) => { nextState?: GatePersistedState; result: T }): T {
     const { nextState, result } = fn(cloneState(this.snapshot));
     if (nextState) {
-      this.snapshot = cloneState(nextState);
+      this.snapshot = parsePersistedGateState(nextState, 'in-memory');
     }
     return result;
-  }
-}
-
-/**
- * Lockfile-protected atomic file-backed state store with stale-lock recovery.
- * - Executes check-and-write mutations strictly INSIDE the exclusive `.lock` critical section.
- * - Recovers cleanly if a crashed process left an orphaned `.lock` (dead PID or age > 30s).
- * - Validates every entry on load; never wipes terminal states on corrupt files.
- */
-export class FileGateStateStore implements GateStateStore {
-  private readonly filePath: string;
-
-  constructor(filePath: string) {
-    this.filePath = filePath;
-  }
-
-  public load(): GatePersistedState {
-    if (!existsSync(this.filePath)) {
-      return { schemaVersion: '1.0.0', lifecycle: {}, reservedInvoices: {} };
-    }
-    const raw: unknown = JSON.parse(readFileSync(this.filePath, 'utf8'));
-    return parsePersistedState(raw, this.filePath);
-  }
-
-  /**
-   * Atomically creates a lock file containing complete `{ pid, token }` metadata from
-   * byte zero via temp-file + hard-link (`linkSync`), eliminating empty/partial lock files.
-   */
-  private tryCreateLockAtomic(lockPath: string, ownerToken: string): boolean {
-    const candPath = `${lockPath}.cand-${process.pid}-${ownerToken}`;
-    writeFileSync(candPath, JSON.stringify({ pid: process.pid, token: ownerToken, createdAtMs: Date.now() }), {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
-    try {
-      linkSync(candPath, lockPath);
-      return true;
-    } catch {
-      return false;
-    } finally {
-      try {
-        unlinkSync(candPath);
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  private releaseLockIfOwned(lockPath: string, ownerToken: string): void {
-    try {
-      const current = JSON.parse(readFileSync(lockPath, 'utf8')) as { token?: unknown };
-      if (current.token === ownerToken) {
-        unlinkSync(lockPath);
-      }
-    } catch {
-      // Lock already removed or unreadable
-    }
-  }
-
-  private readLockPid(lockPath: string): { valid: boolean; pid: number | null } {
-    try {
-      const meta = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: unknown };
-      if (typeof meta.pid === 'number' && Number.isInteger(meta.pid) && meta.pid > 0) {
-        return { valid: true, pid: meta.pid };
-      }
-      return { valid: false, pid: null };
-    } catch {
-      return { valid: false, pid: null };
-    }
-  }
-
-  private tryCleanStaleLock(lockPath: string): void {
-    // Serialize stale-lock inspection + unlink behind a dedicated reclaim lock that ALSO
-    // never evicts a live PID and releases strictly by ownership token.
-    const reclaimLockPath = `${lockPath}.reclaim`;
-    const reclaimToken = randomUUID();
-    if (!this.tryCreateLockAtomic(reclaimLockPath, reclaimToken)) {
-      const existingReclaim = this.readLockPid(reclaimLockPath);
-      if (existingReclaim.valid && existingReclaim.pid !== null && !isPidAlive(existingReclaim.pid)) {
-        try {
-          unlinkSync(reclaimLockPath);
-        } catch {
-          // ignore
-        }
-      }
-      return;
-    }
-
-    try {
-      const info = this.readLockPid(lockPath);
-      // NEVER evict a lock owned by a currently alive PID.
-      if (info.valid && info.pid !== null && isPidAlive(info.pid)) {
-        return;
-      }
-      // Dead PID or corrupted non-JSON lock file: safe to clean up inside exclusive reclaim mutex.
-      unlinkSync(lockPath);
-    } catch {
-      // Lock disappeared concurrently
-    } finally {
-      this.releaseLockIfOwned(reclaimLockPath, reclaimToken);
-    }
-  }
-
-  private withFileLock<T>(fn: () => T): T {
-    mkdirSync(dirname(this.filePath), { recursive: true });
-    const lockPath = `${this.filePath}.lock`;
-    const ownerToken = randomUUID();
-    const deadline = Date.now() + 5_000;
-    while (!this.tryCreateLockAtomic(lockPath, ownerToken)) {
-      this.tryCleanStaleLock(lockPath);
-      if (Date.now() > deadline) {
-        throw new Error(`Timed out acquiring gate state file lock (${lockPath}).`);
-      }
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
-    }
-    try {
-      return fn();
-    } finally {
-      this.releaseLockIfOwned(lockPath, ownerToken);
-    }
-  }
-
-  public mutate<T>(fn: (disk: GatePersistedState) => { nextState?: GatePersistedState; result: T }): T {
-    return this.withFileLock(() => {
-      const disk = this.load();
-      const { nextState, result } = fn(cloneState(disk));
-      if (nextState) {
-        const tmpPath = `${this.filePath}.tmp-${process.pid}-${Date.now()}`;
-        writeFileSync(tmpPath, `${JSON.stringify(nextState, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-        renameSync(tmpPath, this.filePath);
-      }
-      return result;
-    });
   }
 }
 
@@ -400,7 +248,6 @@ export class SponsoredSettlementGate {
     this.profile = profile;
     this.runId = runId;
     this.store = store;
-    // Validate state file eagerly on construction.
     this.store.load();
   }
 
@@ -476,8 +323,7 @@ export class SponsoredSettlementGate {
 
   /**
    * Atomically reconciles a persisted `pending_reconcile` or `in_flight` reservation inside the
-   * store lock. `settled` is terminal; when `expectedTxHash` is supplied on release, a newer
-   * reservation with a different txHash is never deleted.
+   * store transaction. `settled` is terminal and requires a non-empty `txHash`.
    */
   public async reconcilePendingInvoice(
     invoiceId: string,
@@ -610,7 +456,6 @@ export class SponsoredSettlementGate {
           );
         }
 
-        // Quick pre-chain check against current disk state (own properties only)
         const preSnap = this.store.load();
         const preExisting = ownGet(preSnap.reservedInvoices, invoice.invoiceId);
         if (preExisting) {
@@ -740,8 +585,7 @@ export class SponsoredSettlementGate {
           );
         }
 
-        // ATOMIC conditional reserve INSIDE the store `.lock`: re-verifies BOTH freeze mode
-        // and reservation absence on disk so two processes sharing a state file can NEVER both sign!
+        // ATOMIC conditional reserve inside the store transaction (`BEGIN IMMEDIATE` for SQLite).
         const reserveOutcome = this.store.mutate<
           | { kind: 'acquired' }
           | { kind: 'blocked_freeze'; entry: BadgeLifecycleEntry }
@@ -791,11 +635,10 @@ export class SponsoredSettlementGate {
 
         try {
           const exec = await executeSponsoredSettlement();
-          if (exec.success && exec.txHash) {
-            const finalTxHash = exec.txHash;
+          if (exec.success && exec.txHash && exec.txHash.trim().length > 0) {
+            const finalTxHash = exec.txHash.trim();
             const settled = this.store.mutate((disk) => {
               const cur = ownGet(disk.reservedInvoices, invoice.invoiceId);
-              // Terminal `settled` record is immutable: never overwrite an already-settled record!
               if (cur?.status === 'settled') {
                 return { result: { txHash: cur.txHash, reusedExisting: cur.txHash !== finalTxHash } };
               }
