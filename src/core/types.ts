@@ -32,7 +32,7 @@ export interface ExternalKeySpec {
  */
 export type CustodyEpochState =
   | { state: 'no_transfers' }
-  | { state: 'transferred'; lastTransferBlockHeight: number }
+  | { state: 'transferred'; lastTransferBlockHeight: number; lastTransferEventId?: string }
   | { state: 'unknown'; reason: string };
 
 export interface OnChainAgentRecord {

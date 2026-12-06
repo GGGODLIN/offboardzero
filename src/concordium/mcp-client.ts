@@ -302,19 +302,30 @@ export class AgentRegistryMcpClient {
         custodyEpoch = { state: 'unknown', reason: 'agent_history_missing_events_array' };
       } else {
         let maxTransferBlock: number | null = null;
+        let lastTransferEventId: string | undefined;
+        let malformedTransferReason: string | null = null;
         for (const ev of events) {
           const rec = asRecord(ev);
           const kind = String(rec.event_name ?? rec.event_type ?? rec.kind ?? rec.type ?? '').toLowerCase();
           if (kind.includes('transfer')) {
-            const bh = Number(rec.block_height ?? rec.blockHeight ?? rec.height);
-            if (Number.isFinite(bh) && (maxTransferBlock === null || bh > maxTransferBlock)) {
+            const rawBh = rec.block_height ?? rec.blockHeight ?? rec.height;
+            const bh = typeof rawBh === 'number' || typeof rawBh === 'string' ? Number(rawBh) : NaN;
+            const txHash = asStringOrNull(rec.tx_hash ?? rec.txHash);
+            const evIdx = rec.event_index ?? rec.eventIndex ?? 0;
+            if (!Number.isFinite(bh) || bh < 0) {
+              malformedTransferReason = 'malformed_transfer_event_missing_block_height';
+              break;
+            }
+            if (maxTransferBlock === null || bh >= maxTransferBlock) {
               maxTransferBlock = bh;
+              lastTransferEventId = `${bh}:${txHash ?? 'tx'}:${String(evIdx)}`;
             }
           }
         }
-        custodyEpoch =
-          maxTransferBlock !== null
-            ? { state: 'transferred', lastTransferBlockHeight: maxTransferBlock }
+        custodyEpoch = malformedTransferReason
+          ? { state: 'unknown', reason: malformedTransferReason }
+          : maxTransferBlock !== null
+            ? { state: 'transferred', lastTransferBlockHeight: maxTransferBlock, lastTransferEventId }
             : { state: 'no_transfers' };
       }
     }
@@ -356,18 +367,24 @@ export class AgentRegistryMcpClient {
       },
     });
     if (raw === null) return null;
+    if (typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error('Malformed owner_of_key response: expected JSON object.');
+    }
     const node = asRecord(raw);
+    if (node.found === false) {
+      return null;
+    }
     const owner = asStringOrNull(node.owner ?? node.account ?? node.concordium_account);
-    if (node.found === false || !owner) {
+    if (!owner) {
       if (typeof node.status === 'string' && node.status.trim().toLowerCase() === 'revoked') {
         return {
-          owner: owner ?? '',
+          owner: '',
           externalKey: key,
           status: 'Revoked',
           lastUpdated: asStringOrNull(node.updated_at ?? node.revoked_at),
         };
       }
-      return null;
+      throw new Error('Malformed owner_of_key response: missing owner and found flag.');
     }
     const status = parseStrictStatus(node.status, 'owner_of_key');
     return {

@@ -115,15 +115,23 @@ async function runLiveVerificationInternal(receipt: RunReceipt): Promise<LiveVer
     };
   }
 
-  const cis8RevokeLive = txFinalityByHash[receipt.offboardScenario.transactions.cis8Revoke.txHash];
-  const cis8RevokeFinalizedOnChain = Boolean(cis8RevokeLive?.finalized && cis8RevokeLive.outcome === 'success');
+  const cis8RevokeEntry = txFinalities.find(
+    ({ tx }) => tx.txHash === receipt.offboardScenario.transactions.cis8Revoke.txHash,
+  );
+  const targetPubKeyHex = receipt.offboardScenario.externalKey.publicKeyHex.toLowerCase();
+  const cis8RevokeMatchesKey = Boolean(
+    cis8RevokeEntry &&
+      cis8RevokeEntry.res.finalized &&
+      cis8RevokeEntry.res.outcome === 'success' &&
+      cis8RevokeEntry.res.rawEventsHex.some((hex) => hex.toLowerCase().includes(targetPubKeyHex)),
+  );
 
-  // Strictly separate transport failure (`unknown`), missing without revoke proof (`missing`), and confirmed `Revoked`.
+  // Strictly separate transport failure (`unknown`), missing without matching revoke proof (`missing`), and confirmed `Revoked`.
   let liveCis8Status: LiveDiagnosticSnapshot['offboardCis8Status'];
   if (!offboardCis8Settled.ok) {
     liveCis8Status = 'unknown';
   } else if (offboardCis8Settled.value === null) {
-    liveCis8Status = cis8RevokeFinalizedOnChain ? 'Revoked' : 'missing';
+    liveCis8Status = cis8RevokeMatchesKey ? 'Revoked' : 'missing';
   } else {
     liveCis8Status = offboardCis8Settled.value.status;
   }

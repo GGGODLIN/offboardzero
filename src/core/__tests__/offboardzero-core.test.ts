@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -27,6 +27,8 @@ import {
   type TxReceipt,
 } from '../index';
 import { classifyReenrollOutcome, parseRetryAfterSeconds } from '../../concordium/aauth-client';
+import { inspectConcordiumX402Payload } from '../../concordium/x402-inspect';
+import { parseAndProjectRunReceipt } from '../../lib/receipt-loader';
 
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 
@@ -580,17 +582,41 @@ describe('SponsoredSettlementGate persistence, safety, and reconciliation invari
       expect(afterReconcile.txHash).toBe('04'.repeat(32));
       expect(attempts).toBe(1);
 
-      // Reassigned creditor invoice version increments cleanly
-      const reassigned = reassignInvoiceCreditor(inv, {
-        newInvoiceId: 'inv-restart-1-v2',
+      // Terminal `settled` reservation cannot be deleted or overwritten by a late reconcile call
+      await expect(
+        gate2.reconcilePendingInvoice('inv-restart-1', { resolution: 'confirmed_failed_or_expired' }),
+      ).rejects.toThrow(/terminal "settled"/i);
+
+      // Reassigning a settled or non-halted invoice is rejected; halted invoice without reservation succeeds
+      expect(() =>
+        reassignInvoiceCreditor(inv, {
+          newInvoiceId: 'inv-bad',
+          newOwnerAccount: OWNER_B,
+          newAgentWallet: OWNER_B,
+          newCustodyEpochTransferBlock: 777,
+          acceptedAtBlockHeight: 778,
+          gate: gate2,
+        }),
+      ).toThrow(/status must be "halted"/i);
+
+      const haltedInv = makeInvoice({ invoiceId: 'inv-halted-orig', status: 'halted' });
+      const { supersededOriginal, reassignedInvoice } = reassignInvoiceCreditor(haltedInv, {
+        newInvoiceId: 'inv-halted-v2',
         newOwnerAccount: OWNER_B,
         newAgentWallet: OWNER_B,
         newCustodyEpochTransferBlock: 777,
         acceptedAtBlockHeight: 778,
+        gate: gate2,
       });
-      expect(reassigned.version).toBe(2);
-      expect(reassigned.reassignedFromInvoiceId).toBe('inv-restart-1');
-      expect(reassigned.payTo).toBe(OWNER_B);
+      expect(supersededOriginal.status).toBe('reassigned');
+      expect(reassignedInvoice.version).toBe(2);
+      expect(reassignedInvoice.reassignedFromInvoiceId).toBe('inv-halted-orig');
+      expect(reassignedInvoice.payTo).toBe(OWNER_B);
+
+      // Corrupt existing state file throws instead of silently wiping terminal freezes
+      const corruptPath = join(dir, 'corrupt.json');
+      writeFileSync(corruptPath, JSON.stringify({ schemaVersion: '1.0.0', lifecycle: {} }), 'utf8');
+      expect(() => new FileGateStateStore(corruptPath).load()).toThrow(/missing reservedInvoices/i);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -637,14 +663,39 @@ describe('SponsoredSettlementGate persistence, safety, and reconciliation invari
 });
 
 describe('AAuth classification and diagnoseRun strict live checks', () => {
-  it('treats AAuth 503 as not_confirmed (never refused) and parses Retry-After cleanly', () => {
+  it('treats AAuth 503 and generic 403 forbidden as not_confirmed, preserves Retry-After, and inspects x402 memos', () => {
     expect(classifyReenrollOutcome(503, 'http_503')).toBe('not_confirmed');
     expect(classifyReenrollOutcome(429, 'rate_limited')).toBe('rate_limited');
     expect(classifyReenrollOutcome(403, 'no_badge')).toBe('refused');
     expect(classifyReenrollOutcome(403, 'hint_mismatch')).toBe('refused');
+    expect(classifyReenrollOutcome(403, 'forbidden')).toBe('not_confirmed');
     expect(classifyReenrollOutcome(403, 'unexpected_proxy_block')).toBe('not_confirmed');
     expect(parseRetryAfterSeconds('12')).toBe(12);
-    expect(parseRetryAfterSeconds('120')).toBe(60);
+    expect(parseRetryAfterSeconds('120')).toBe(120);
+
+    const inspected = inspectConcordiumX402Payload({
+      x402Version: 2,
+      accepted: {
+        scheme: 'exact',
+        network: TESTNET_PROFILE.caip2 as `${string}:${string}`,
+        amount: '500000',
+        asset: 'CCD',
+        payTo: OWNER_B,
+        maxTimeoutSeconds: 60,
+        extra: {},
+      },
+      payload: {
+        transaction: {
+          type: 'transferWithMemo',
+          header: { expiry: 1_796_550_000 },
+          payload: { amount: '500000', toAddress: OWNER_B, memo: 'pii' },
+        },
+      },
+    });
+    expect(inspected.hasMemo).toBe(true);
+    expect(inspected.amountMicroCcd).toBe('500000');
+    expect(inspected.payTo).toBe(OWNER_B);
+    expect(inspected.expiryIso).toContain('2026-12-06');
   });
 
   it('requires live tx finality, rejects missing entries / unknown CIS-8 / inactive transfer badge, and clears trusted block on genesis mismatch', () => {
@@ -933,5 +984,14 @@ describe('AAuth classification and diagnoseRun strict live checks', () => {
     expect(wrongGenesis.overallStatus).toBe('STUCK_OR_MISMATCH');
     expect(wrongGenesis.firstStuckStep).toBe('network_genesis');
     expect(wrongGenesis.lastTrustedBlockHeight).toBeNull();
+
+    // Receipt loader recursively strips extra unexpected nested properties before passing to client props
+    const injected = {
+      ...receipt,
+      offboardScenario: { ...receipt.offboardScenario, secretLeak: 'should-be-stripped' },
+      transferScenario: { ...receipt.transferScenario, extraField: 'should-be-stripped' },
+    };
+    const projected = parseAndProjectRunReceipt(injected);
+    expect(JSON.stringify(projected)).not.toContain('should-be-stripped');
   });
 });

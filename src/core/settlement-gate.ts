@@ -23,33 +23,6 @@ export interface GateStateStore {
   save(state: GatePersistedState): void;
 }
 
-export function reassignInvoiceCreditor(
-  haltedInvoice: InvoiceSnapshot,
-  opts: {
-    newInvoiceId: string;
-    newOwnerAccount: string;
-    newAgentWallet: string;
-    newCustodyEpochTransferBlock: number | null;
-    acceptedAtBlockHeight: number | null;
-    reassignedAt?: string;
-  },
-): InvoiceSnapshot {
-  return {
-    ...haltedInvoice,
-    invoiceId: opts.newInvoiceId,
-    version: haltedInvoice.version + 1,
-    payTo: opts.newAgentWallet,
-    ownerAtAcceptance: opts.newOwnerAccount,
-    agentWalletAtAcceptance: opts.newAgentWallet,
-    custodyEpochTransferBlock: opts.newCustodyEpochTransferBlock,
-    acceptedAtBlockHeight: opts.acceptedAtBlockHeight,
-    acceptedAt: opts.reassignedAt ?? new Date().toISOString(),
-    status: 'open',
-    settlementAttempt: 0,
-    reassignedFromInvoiceId: haltedInvoice.invoiceId,
-  };
-}
-
 export class InMemoryGateStateStore implements GateStateStore {
   private snapshot: GatePersistedState = {
     schemaVersion: '1.0.0',
@@ -75,8 +48,9 @@ export class InMemoryGateStateStore implements GateStateStore {
 }
 
 /**
- * Atomic file-backed state store (temp file + rename) so kill-list freezes and
- * in-flight invoice reservations survive process crashes and restarts.
+ * Atomic file-backed state store (temp file + rename).
+ * Only initializes an empty state when the file does not exist; any corrupt or
+ * incompatible existing file throws immediately so terminal freezes are never wiped.
  */
 export class FileGateStateStore implements GateStateStore {
   private readonly filePath: string;
@@ -89,11 +63,24 @@ export class FileGateStateStore implements GateStateStore {
     if (!existsSync(this.filePath)) {
       return { schemaVersion: '1.0.0', lifecycle: {}, reservedInvoices: {} };
     }
-    const raw = JSON.parse(readFileSync(this.filePath, 'utf8')) as Partial<GatePersistedState>;
+    const raw: unknown = JSON.parse(readFileSync(this.filePath, 'utf8'));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error(`Corrupt gate state file (${this.filePath}): expected JSON object.`);
+    }
+    const rec = raw as Record<string, unknown>;
+    if (rec.schemaVersion !== '1.0.0') {
+      throw new Error(`Unsupported gate state schemaVersion "${String(rec.schemaVersion)}" in ${this.filePath}.`);
+    }
+    if (!rec.lifecycle || typeof rec.lifecycle !== 'object' || Array.isArray(rec.lifecycle)) {
+      throw new Error(`Corrupt gate state file (${this.filePath}): missing lifecycle map.`);
+    }
+    if (!rec.reservedInvoices || typeof rec.reservedInvoices !== 'object' || Array.isArray(rec.reservedInvoices)) {
+      throw new Error(`Corrupt gate state file (${this.filePath}): missing reservedInvoices map.`);
+    }
     return {
       schemaVersion: '1.0.0',
-      lifecycle: raw.lifecycle && typeof raw.lifecycle === 'object' ? raw.lifecycle : {},
-      reservedInvoices: raw.reservedInvoices && typeof raw.reservedInvoices === 'object' ? raw.reservedInvoices : {},
+      lifecycle: rec.lifecycle as Record<string, BadgeLifecycleEntry>,
+      reservedInvoices: rec.reservedInvoices as Record<string, ReservedInvoiceEntry>,
     };
   }
 
@@ -142,12 +129,61 @@ export interface ChainStateLookup {
 }
 
 /**
+ * Creates a new versioned invoice ONLY from a confirmed halted invoice (never from a settled or open invoice).
+ */
+export function reassignInvoiceCreditor(
+  haltedInvoice: InvoiceSnapshot,
+  opts: {
+    newInvoiceId: string;
+    newOwnerAccount: string;
+    newAgentWallet: string;
+    newCustodyEpochTransferBlock: number | null;
+    acceptedAtBlockHeight: number | null;
+    reassignedAt?: string;
+    gate?: SponsoredSettlementGate;
+  },
+): { supersededOriginal: InvoiceSnapshot; reassignedInvoice: InvoiceSnapshot } {
+  if (haltedInvoice.status !== 'halted') {
+    throw new Error(
+      `Cannot reassign invoice ${haltedInvoice.invoiceId}: status must be "halted" (observed "${String(haltedInvoice.status)}").`,
+    );
+  }
+  if (opts.gate) {
+    const reserved = opts.gate.getReservedInvoice(haltedInvoice.invoiceId);
+    if (reserved) {
+      throw new Error(
+        `Cannot reassign invoice ${haltedInvoice.invoiceId}: reservation already exists in state "${reserved.status}".`,
+      );
+    }
+  }
+  const supersededOriginal: InvoiceSnapshot = {
+    ...haltedInvoice,
+    status: 'reassigned',
+  };
+  const reassignedInvoice: InvoiceSnapshot = {
+    ...haltedInvoice,
+    invoiceId: opts.newInvoiceId,
+    version: haltedInvoice.version + 1,
+    payTo: opts.newAgentWallet,
+    ownerAtAcceptance: opts.newOwnerAccount,
+    agentWalletAtAcceptance: opts.newAgentWallet,
+    custodyEpochTransferBlock: opts.newCustodyEpochTransferBlock,
+    acceptedAtBlockHeight: opts.acceptedAtBlockHeight,
+    acceptedAt: opts.reassignedAt ?? new Date().toISOString(),
+    status: 'open',
+    settlementAttempt: 0,
+    reassignedFromInvoiceId: haltedInvoice.invoiceId,
+  };
+  return { supersededOriginal, reassignedInvoice };
+}
+
+/**
  * Single persistent enforcement boundary wrapping `@x402/concordium` sponsor signing & submission.
  * - Persists freeze modes & invoice reservations atomically before signing (survives restarts).
- * - Treats `REVOKED_PERMANENT` as an irreversible terminal freeze state.
+ * - Treats both `REVOKED_PERMANENT` and `settled` invoice reservations as irreversible terminal states.
  * - Serializes freeze/offboard/transfer mutations and settlements per derived canonicalBadgeId.
  * - Guards cross-badge invoice replay with synchronous atomic reservation before any `await`.
- * - Enforces owner, wallet, payload match, memo prohibition, and tri-state custody-epoch equality.
+ * - Enforces owner, wallet, decoded payload match, memo prohibition, and tri-state custody-epoch equality.
  */
 export class SponsoredSettlementGate {
   private readonly profile: NetworkProfile;
@@ -231,6 +267,12 @@ export class SponsoredSettlementGate {
     return this.reservedInvoices.get(invoiceId);
   }
 
+  public listPendingInvoices(): ReservedInvoiceEntry[] {
+    return [...this.reservedInvoices.values()].filter(
+      (r) => r.status === 'pending_reconcile' || r.status === 'in_flight',
+    );
+  }
+
   public countInFlightForBadge(canonicalBadgeId: string): number {
     let count = 0;
     for (const rec of this.reservedInvoices.values()) {
@@ -243,8 +285,10 @@ export class SponsoredSettlementGate {
   }
 
   /**
-   * Reconciles a persisted `pending_reconcile` or `in_flight` invoice after restart using
-   * verified on-chain finality or confirmed transaction expiry.
+   * Reconciles a persisted `pending_reconcile` or `in_flight` invoice using verified on-chain
+   * finality or confirmed transaction expiry.
+   * - `settled` is an irreversible terminal state (cannot be deleted or overwritten).
+   * - If a txHash was already recorded, `finalized_success` must match it (no silent hash overwrite).
    */
   public async reconcilePendingInvoice(
     invoiceId: string,
@@ -258,7 +302,15 @@ export class SponsoredSettlementGate {
     return this.withBadgeLock(existing.canonicalBadgeId, async () => {
       const rec = this.reservedInvoices.get(invoiceId);
       if (!rec) return null;
+      if (rec.status === 'settled') {
+        throw new Error(`Cannot reconcile invoice ${invoiceId}: already in terminal "settled" state (${rec.txHash ?? 'unknown'}).`);
+      }
       if (outcome.resolution === 'finalized_success') {
+        if (rec.txHash && rec.txHash !== outcome.txHash) {
+          throw new Error(
+            `Cannot reconcile invoice ${invoiceId} with mismatched txHash (${outcome.txHash} != recorded ${rec.txHash}).`,
+          );
+        }
         const updated: ReservedInvoiceEntry = {
           ...rec,
           status: 'settled',
@@ -282,7 +334,6 @@ export class SponsoredSettlementGate {
     const { invoice, payloadCheck, executeSponsoredSettlement } = req;
     const checkedAt = new Date().toISOString();
 
-    // Derive canonicalBadgeId from trusted network profile + tokenId (never blindly trust caller string).
     const derivedCanonical = buildCanonicalBadgeId(this.profile.genesisHash, this.profile.cis8004, invoice.tokenId);
 
     const makeReceipt = (
@@ -331,8 +382,6 @@ export class SponsoredSettlementGate {
       );
     }
 
-    // Synchronous cross-badge invoice claim BEFORE any await so two concurrent calls for
-    // the same invoiceId cannot slip past idempotency under different badge locks.
     if (this.activeInvoiceIds.has(invoice.invoiceId)) {
       return makeReceipt(
         'PENDING_RECONCILE',
@@ -343,7 +392,6 @@ export class SponsoredSettlementGate {
 
     try {
       return await this.withBadgeLock(derivedCanonical, async () => {
-        // 1. Privacy guardrail: reject transferWithMemo on demo sponsored payments.
         if (payloadCheck.hasMemo) {
           return makeReceipt(
             'BLOCKED_MEMO_FORBIDDEN',
@@ -351,7 +399,6 @@ export class SponsoredSettlementGate {
           );
         }
 
-        // 2. Payload-to-invoice binding check inside the gate before sponsor signing.
         if (
           payloadCheck.asset !== 'CCD' ||
           payloadCheck.amountMicroCcd !== invoice.amountMicroCcd ||
@@ -363,7 +410,6 @@ export class SponsoredSettlementGate {
           );
         }
 
-        // 3. Persistent idempotency guard: prevent duplicate settlement across retries or restarts.
         const existing = this.reservedInvoices.get(invoice.invoiceId);
         if (existing) {
           if (existing.status === 'settled') {
@@ -385,7 +431,6 @@ export class SponsoredSettlementGate {
           );
         }
 
-        // 4. Hot-path local freeze / kill-list check (serialized with offboard/transfer).
         const entry = this.lifecycle.get(derivedCanonical);
         if (entry && entry.freezeMode !== 'ACTIVE') {
           return makeReceipt(
@@ -394,7 +439,6 @@ export class SponsoredSettlementGate {
           );
         }
 
-        // 5. Fresh on-chain readback before sponsor signing.
         const chainRes = await chainLookup.readBadgeState(invoice.tokenId);
         if (!chainRes.ok) {
           return makeReceipt(
@@ -420,7 +464,6 @@ export class SponsoredSettlementGate {
           );
         }
 
-        // Fail-closed whenever custody history could not be verified (prevents A -> B -> A bypass on MCP outage).
         if (agent.custodyEpoch.state === 'unknown') {
           return makeReceipt(
             'BLOCKED_CHAIN_UNCONFIRMED',
@@ -450,7 +493,6 @@ export class SponsoredSettlementGate {
           );
         }
 
-        // Catches A -> B -> A round-trip ownership transfers where owner & wallet match again!
         if (currentEpochBlock !== invoice.custodyEpochTransferBlock) {
           return makeReceipt(
             'HALTED_EPOCH_CHANGED',
@@ -490,7 +532,6 @@ export class SponsoredSettlementGate {
           );
         }
 
-        // 6. Persist invoice reservation BEFORE sponsor signing so crashes never cause double-pay.
         this.reservedInvoices.set(invoice.invoiceId, {
           invoiceId: invoice.invoiceId,
           canonicalBadgeId: derivedCanonical,
@@ -528,7 +569,6 @@ export class SponsoredSettlementGate {
             );
           }
 
-          // Only release reservation when failure is PROVEN to have occurred BEFORE broadcast.
           if (exec.preSubmitRejected && !exec.txHash && !exec.timedOutAfterBroadcast) {
             this.reservedInvoices.delete(invoice.invoiceId);
             this.persist();
@@ -546,7 +586,6 @@ export class SponsoredSettlementGate {
             );
           }
 
-          // Any uncertain broadcast outcome stays locked as PENDING_RECONCILE until explicitly reconciled.
           this.reservedInvoices.set(invoice.invoiceId, {
             invoiceId: invoice.invoiceId,
             canonicalBadgeId: derivedCanonical,

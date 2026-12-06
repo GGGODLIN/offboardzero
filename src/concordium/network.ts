@@ -64,11 +64,20 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): 
   });
 }
 
-export async function withGrpcRetry<T>(fn: () => Promise<T>, maxAttempts = 5, perAttemptTimeoutMs = 15_000): Promise<T> {
+export async function withGrpcRetry<T>(
+  fn: () => Promise<T>,
+  maxAttempts = 5,
+  perAttemptTimeoutMs = 15_000,
+  overallDeadlineMs?: number,
+): Promise<T> {
   let lastErr: Error | null = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const budget = overallDeadlineMs !== undefined ? Math.min(perAttemptTimeoutMs, overallDeadlineMs - Date.now()) : perAttemptTimeoutMs;
+    if (budget <= 0) {
+      throw lastErr ?? new Error('Concordium gRPC call exceeded overall deadline');
+    }
     try {
-      return await withTimeout(fn(), perAttemptTimeoutMs, 'Concordium gRPC call');
+      return await withTimeout(fn(), budget, 'Concordium gRPC call');
     } catch (err) {
       lastErr = err instanceof Error ? err : new Error(String(err));
       const transient = /UNAVAILABLE|502|503|504|DEADLINE_EXCEEDED|ECONNRESET|ETIMEDOUT|Bad Gateway|timed out/i.test(
@@ -77,7 +86,14 @@ export async function withGrpcRetry<T>(fn: () => Promise<T>, maxAttempts = 5, pe
       if (!transient || attempt === maxAttempts) {
         throw lastErr;
       }
-      await new Promise((r) => setTimeout(r, 1000 * attempt));
+      const backoffMs = 1000 * attempt;
+      if (overallDeadlineMs !== undefined) {
+        const remaining = overallDeadlineMs - Date.now();
+        if (remaining <= 0) throw lastErr;
+        await new Promise((r) => setTimeout(r, Math.min(backoffMs, remaining)));
+      } else {
+        await new Promise((r) => setTimeout(r, backoffMs));
+      }
     }
   }
   throw lastErr ?? new Error('gRPC call failed');
@@ -150,10 +166,12 @@ export async function readTxFinality(
   txHashHex: string,
   timeoutMs = 15_000,
 ): Promise<FinalizedTxCheck> {
+  const deadlineMs = Date.now() + timeoutMs;
   const status = await withGrpcRetry(
     () => client.getBlockItemStatus(TransactionHash.fromHexString(txHashHex)),
     3,
     timeoutMs,
+    deadlineMs,
   );
   if (status.status !== 'finalized') {
     return {
@@ -168,11 +186,19 @@ export async function readTxFinality(
 
   const blockHash = status.outcome.blockHash.toString();
   let blockHeight: number | null = null;
-  try {
-    const blockInfo = await withGrpcRetry(() => client.getBlockInfo(status.outcome.blockHash), 2, 10_000);
-    blockHeight = Number(blockInfo.blockHeight);
-  } catch {
-    blockHeight = null;
+  const remainingForBlock = deadlineMs - Date.now();
+  if (remainingForBlock > 50) {
+    try {
+      const blockInfo = await withGrpcRetry(
+        () => client.getBlockInfo(status.outcome.blockHash),
+        2,
+        Math.min(remainingForBlock, 10_000),
+        deadlineMs,
+      );
+      blockHeight = Number(blockInfo.blockHeight);
+    } catch {
+      blockHeight = null;
+    }
   }
 
   const summary = status.outcome.summary;

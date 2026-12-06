@@ -10,7 +10,7 @@ Built for the **Concordium × Encode Club: Trusted Agents Hackathon**.
 
 When an AI agent is compromised, rotated, or sold/reassigned on Concordium, calling a single contract revoke is **not enough**:
 
-1. **The 61-Minute Ghost-Session Window (`AAuth`)**: Official Concordium AAuth agent tokens (`aa-agent+jwt`) are stateless JWTs valid for **1 hour** (`exp`), and the upstream AAuth issuer caches on-chain lookups for **60 seconds**. Even after both `CIS-8` and `CIS-8004` are finalized `Revoked` on-chain, an unmodified AAuth resource (`https://whoami.aauth.dev/`) still returns **`HTTP 200 OK`** for the pre-revoke JWT until `exp`.
+1. **Up to 61-Minute Ghost-Session Exposure (`AAuth`)**: Official Concordium AAuth agent tokens (`aa-agent+jwt`) are stateless JWTs valid for **1 hour** (`exp`), and the upstream AAuth issuer caches on-chain lookups for **60 seconds** (an up to 61-minute combined worst-case window; in our live Testnet run below, **59m 26s** remained on the pre-revoke JWT after on-chain revocation finalized). Even after both `CIS-8` and `CIS-8004` are finalized `Revoked` on-chain, an unmodified AAuth resource (`https://whoami.aauth.dev/`) still returns **`HTTP 200 OK`** for the pre-revoke JWT until `exp`.
 2. **Sponsored Gas / Payment Leak (`@x402/concordium` V1)**: A facilitator sponsor signing V1 gasless transactions without a serialized pre-sign kill-list and live ownership check can still pay for a revoked or mid-transfer agent.
 3. **Ownership Transfer Payable Split (`CIS-8004.transfer`)**: Transferring an `Active` badge from Owner A to Owner B clears `agent_wallet` on-chain. Once Owner B calls `setAgentWallet`, any pre-transfer invoice accepted under Owner A must be **halted** (`HALTED_OWNER_CHANGED`) — never silently paid to Owner B — while post-transfer invoices accepted under Owner B settle cleanly via `@x402/concordium`. Even an `A → B → A` round-trip is caught via `custodyEpochTransferBlock`.
 
@@ -31,11 +31,11 @@ Every transaction below was executed and finalized live on **Concordium Testnet*
 | 3. `CIS-8` Revoke Key Binding (First) | `#51747354` | [`ceca102dc262...`](https://ccdexplorer.io/testnet/transaction/ceca102dc262696a1382fc4200d063575f6864281acad462ec202644bdca7625) |
 | 4. `CIS-8004` Revoke Badge `#1820` (Second) | `#51747363` | [`1bf7bb33482f...`](https://ccdexplorer.io/testnet/transaction/1bf7bb33482fe5f3e94c664735e9c3100ebcafbe8095b98e25a5580082da35ec) |
 
-**3-Probe Causal Contrast on the Exact Same Pre-Revoke JWT (`fp: 6c2e1953c50f528c`, `exp: 2026-12-06T11:44:23Z`):**
-- **Without OffboardZero** (`whoami.aauth.dev` post-revoke): **`HTTP 200 OK`** (ghost session still open until `exp`).
-- **With OffboardZero Direct On-Chain Verify** (`verifyConcordiumAgentToken`, 0s cache): **`REFUSED (badge_not_active)`** immediately after block `#51747363`.
-- **With OffboardZero Sponsor Gate**: **`BLOCKED_KILL_LIST`** (`sponsorSignAttempted: false`, `0 CCD` spent).
-- **Post-60s-Cache Upstream Issuer Re-Enroll** (`aauth-testnet.agentcards.site`): **`HTTP 403 (hint_mismatch)`** once the documented 60-second upstream cache expires.
+**3-Probe Causal Contrast & Pre-Broadcast Sponsor Freeze (JWT `fp: 6c2e1953c50f528c`, `exp: 2026-12-06T11:44:23Z` — ~59 min 26 s post-revoke ghost window):**
+- **Local Sponsor Freeze Before Broadcast** (`10:44:27.837Z`, prior to `CIS-8` revoke broadcast at `10:44:29.020Z` and T1 finalization at `10:44:56.747Z`): **`BLOCKED_KILL_LIST`** (`sponsorSignAttempted: false`, `0 CCD` spent).
+- **Without OffboardZero** (`whoami.aauth.dev` post-revoke): **`HTTP 200 OK`** (ghost session still open for the remaining **59m 26s** until `exp`).
+- **With OffboardZero Direct On-Chain Verify** (`verifyConcordiumAgentToken`, 0s cache): **`REFUSED (badge_not_active)`** immediately after block `#51747363` (T1 `10:44:56.747Z`).
+- **Post-60s-Cache Upstream Issuer Re-Enroll** (`aauth-testnet.agentcards.site`, T2 `10:46:10.469Z`): **`HTTP 403 (hint_mismatch)`** once the documented 60-second upstream cache expires.
 
 ### Scenario B — Ownership Transfer A → B & Payable Invoice Split (Badge `#1821`)
 
@@ -70,7 +70,7 @@ src/
 │   ├── lifecycle.ts          # Two separate crash-resumable state machines (offboard vs. transfer)
 │   ├── settlement-gate.ts    # Serialized x402 sponsor boundary (kill-list, custody-epoch anti-replay, idempotency, memo block)
 │   ├── diagnose.ts           # 3-minute root-cause evaluator
-│   └── __tests__/            # 12 Vitest unit tests covering all race, crash, and round-trip invariants
+│   └── __tests__/            # Vitest unit tests covering state machines, persistence, round-trip, and redaction invariants
 ├── concordium/
 │   ├── mcp-client.ts         # Official Hosted Agent Registry MCP JSON-RPC client with retries
 │   ├── network.ts            # gRPC v2 client, startup genesis guard, retry-wrapped finality + readback
@@ -91,7 +91,7 @@ During live Concordium Testnet verification, calling Hosted MCP `build_transfer`
 
 ```bash
 npm install
-npm test                  # 12/12 core invariant tests (state machines, sponsor gate, round-trip, redaction)
+npm test                  # Run core invariant tests (state machines, persistence, sponsor gate, round-trip, redaction)
 npm run cli:diagnose      # Live read-only verification of all 8 Testnet txs + CIS-8/CIS-8004 state
 npm run dev               # Open http://localhost:3000 Judge Console
 ```

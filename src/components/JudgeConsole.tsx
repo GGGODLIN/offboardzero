@@ -47,14 +47,35 @@ function isLiveVerificationBundle(v: unknown): v is LiveVerificationBundle {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
   const rec = v as Record<string, unknown>;
   const diag = rec.diagnostic as Record<string, unknown> | undefined;
-  return (
-    typeof rec.verifiedAt === 'string' &&
-    typeof rec.genesisMatched === 'boolean' &&
-    Array.isArray(rec.transactions) &&
-    Boolean(rec.offboardBadge && typeof rec.offboardBadge === 'object') &&
-    Boolean(rec.transferBadge && typeof rec.transferBadge === 'object') &&
-    Boolean(diag && typeof diag.overallStatus === 'string')
-  );
+  const off = rec.offboardBadge as Record<string, unknown> | undefined;
+  const xfer = rec.transferBadge as Record<string, unknown> | undefined;
+  if (
+    typeof rec.verifiedAt !== 'string' ||
+    typeof rec.genesisMatched !== 'boolean' ||
+    !Array.isArray(rec.transactions) ||
+    !off ||
+    typeof off.tokenId !== 'string' ||
+    typeof off.liveCis8Status !== 'string' ||
+    typeof off.liveCis8004Status !== 'string' ||
+    !xfer ||
+    typeof xfer.tokenId !== 'string' ||
+    typeof xfer.liveStatus !== 'string' ||
+    !diag ||
+    typeof diag.overallStatus !== 'string'
+  ) {
+    return false;
+  }
+  return rec.transactions.every((item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+    const t = item as Record<string, unknown>;
+    return (
+      typeof t.step === 'string' &&
+      typeof t.txHash === 'string' &&
+      typeof t.finalized === 'boolean' &&
+      typeof t.outcome === 'string' &&
+      typeof t.explorerUrl === 'string'
+    );
+  });
 }
 
 function TxLinkRow({ label, tx, badge }: { label: string; tx: TxReceipt; badge?: string }) {
@@ -242,7 +263,12 @@ export function JudgeConsole({ receipt }: Props) {
           </div>
           <div className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
             {live.transactions.map((t) => {
-              const txOk = t.finalized && t.outcome === 'success';
+              const txOk = live.genesisMatched && t.finalized && t.outcome === 'success';
+              const badgeLabel = !live.genesisMatched
+                ? 'UNVERIFIED'
+                : txOk
+                  ? 'FINALIZED'
+                  : t.outcome.toUpperCase();
               return (
                 <a
                   key={t.txHash}
@@ -256,7 +282,7 @@ export function JudgeConsole({ receipt }: Props) {
                       {t.step === 'X402_SPONSORED_SETTLEMENT' ? 'X402_SPONSORED_TX' : t.step}
                     </div>
                     <div className="mono text-[11px] text-slate-400">
-                      #{t.blockHeight ?? 'n/a'} · {shortHash(t.txHash, 8, 4)}
+                      #{live.genesisMatched ? (t.blockHeight ?? 'n/a') : 'n/a'} · {shortHash(t.txHash, 8, 4)}
                     </div>
                   </div>
                   <span
@@ -264,7 +290,7 @@ export function JudgeConsole({ receipt }: Props) {
                       txOk ? 'bg-emerald-500/15 text-emerald-300' : 'bg-rose-500/15 text-rose-300'
                     }`}
                   >
-                    {txOk ? 'FINALIZED' : t.outcome.toUpperCase()}
+                    {badgeLabel}
                   </span>
                 </a>
               );
@@ -301,9 +327,11 @@ export function JudgeConsole({ receipt }: Props) {
               </div>
               <div className="mono shrink-0 whitespace-nowrap rounded-xl border border-rose-500/40 bg-rose-500/15 px-3.5 py-2 text-right">
                 <div className="text-xl font-bold text-rose-300">
-                  HTTP {off.probes.postRevokeSameJwtWhoami.httpStatus ?? '200'}
+                  HTTP {off.probes.postRevokeSameJwtWhoami.httpStatus ?? 'N/A'}
                 </div>
-                <div className="text-[10px] tracking-wide text-rose-200/80 uppercase">STILL ACCEPTED</div>
+                <div className="text-[10px] tracking-wide text-rose-200/80 uppercase">
+                  {off.probes.postRevokeSameJwtWhoami.verdict === 'accepted' ? 'STILL ACCEPTED' : off.probes.postRevokeSameJwtWhoami.verdict.toUpperCase()}
+                </div>
               </div>
             </div>
 
@@ -376,7 +404,7 @@ export function JudgeConsole({ receipt }: Props) {
                   </div>
                 </div>
                 <span className="mono rounded-md bg-emerald-500/15 px-2 py-1 font-semibold text-emerald-300">
-                  HTTP {off.probes.postCacheReenroll.httpStatus ?? '403'}
+                  HTTP {off.probes.postCacheReenroll.httpStatus ?? 'N/A'}
                 </span>
               </div>
 

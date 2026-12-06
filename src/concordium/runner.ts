@@ -36,8 +36,10 @@ import {
   executeContractUpdate,
   getSharedGrpcClient,
   parseRegisteredTokenIdFromEvents,
+  readTxFinality,
   waitForTxFinalized,
 } from './network';
+import { inspectConcordiumX402Payload } from './x402-inspect';
 
 interface LocalTestnetAccount {
   address: string;
@@ -85,9 +87,52 @@ function signRawEd25519Hex(privKeyHex: string, msg: Buffer): string {
   return sign(null, msg, keyObj).toString('hex');
 }
 
-export async function runFullTestnetDemo(outputReceiptPath: string): Promise<RunReceipt> {
+export async function reconcileRunState(opts: {
+  runId: string;
+  stateDir?: string;
+}): Promise<{ runId: string; reconciled: Array<{ invoiceId: string; action: string; txHash: string | null }> }> {
   const profile = TESTNET_PROFILE;
-  const runId = `offboardzero-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}-${randomUUID().slice(0, 6)}`;
+  const stateDir = opts.stateDir ?? process.env.OFFBOARDZERO_STATE_DIR ?? resolve(process.cwd(), '.scratch', 'offboardzero', 'state');
+  const gateStatePath = join(stateDir, `${opts.runId}-gate-state.json`);
+  const grpc = getSharedGrpcClient(profile);
+  await assertNodeGenesis(grpc, profile);
+
+  const gate = new SponsoredSettlementGate(profile, opts.runId, new FileGateStateStore(gateStatePath));
+  const pending = gate.listPendingInvoices();
+  const reconciled: Array<{ invoiceId: string; action: string; txHash: string | null }> = [];
+
+  for (const rec of pending) {
+    if (rec.txHash) {
+      const fin = await readTxFinality(grpc, rec.txHash, 15_000);
+      if (fin.finalized && fin.outcome === 'success') {
+        await gate.reconcilePendingInvoice(rec.invoiceId, { resolution: 'finalized_success', txHash: rec.txHash });
+        reconciled.push({ invoiceId: rec.invoiceId, action: 'marked_settled', txHash: rec.txHash });
+        continue;
+      }
+      if (fin.finalized && fin.outcome === 'failed') {
+        await gate.reconcilePendingInvoice(rec.invoiceId, { resolution: 'confirmed_failed_or_expired' });
+        reconciled.push({ invoiceId: rec.invoiceId, action: 'released_confirmed_failed', txHash: rec.txHash });
+        continue;
+      }
+    }
+    if (rec.expiryIso && Date.now() > Date.parse(rec.expiryIso) + 30_000) {
+      await gate.reconcilePendingInvoice(rec.invoiceId, { resolution: 'confirmed_failed_or_expired' });
+      reconciled.push({ invoiceId: rec.invoiceId, action: 'released_confirmed_expired', txHash: rec.txHash });
+    } else {
+      reconciled.push({ invoiceId: rec.invoiceId, action: 'kept_pending_until_finality_or_expiry', txHash: rec.txHash });
+    }
+  }
+  return { runId: opts.runId, reconciled };
+}
+
+export async function runFullTestnetDemo(
+  outputReceiptPath: string,
+  opts: { runId?: string } = {},
+): Promise<RunReceipt> {
+  const profile = TESTNET_PROFILE;
+  const runId =
+    opts.runId ??
+    `offboardzero-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}-${randomUUID().slice(0, 6)}`;
   const { ownerA, ownerB, sponsor } = loadDisposableTestnetAccounts();
 
   const stateDir = process.env.OFFBOARDZERO_STATE_DIR ?? resolve(process.cwd(), '.scratch', 'offboardzero', 'state');
@@ -97,6 +142,10 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
   const grpc = getSharedGrpcClient(profile);
   const mcp = new AgentRegistryMcpClient(profile);
   const chainReader = createLiveChainReader(grpc, mcp);
+  if (opts.runId) {
+    // Reconcile any persisted in-flight reservations before resuming an existing runId.
+    await reconcileRunState({ runId, stateDir });
+  }
   const gate = new SponsoredSettlementGate(profile, runId, new FileGateStateStore(gateStatePath));
 
   console.log(`[OffboardZero] Starting live Concordium Testnet run ${runId}`);
@@ -549,49 +598,45 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
     settlementAttempt: 1,
   };
 
+  // Build the actual `@x402/concordium` V1 sponsored payload BEFORE gate entry so the gate
+  // validates the exact decoded amount, payTo, memo flag, and expiry of the transaction to be sponsored.
+  const x402Client = new ClientExactScheme(
+    { accountAddress: AccountAddress.fromBase58(ownerA.address), signer: buildBasicAccountSigner(ownerA.privateKeyHex) },
+    { grpcUrl: `${profile.grpcHost}:${profile.grpcPort}`, useTls: true },
+  );
+  const sponsorSigner = toConcordiumFacilitatorSigner(
+    sponsor.address,
+    buildBasicAccountSigner(sponsor.privateKeyHex),
+    { host: profile.grpcHost, port: profile.grpcPort, useTls: true, network: CONCORDIUM_TESTNET_CAIP2 },
+  );
+  const facilitator = new FacilitatorExactScheme({
+    signer: sponsorSigner,
+    requireFinalization: true,
+    finalizationTimeoutMs: 90_000,
+  });
+
+  const requirements: PaymentRequirements = {
+    scheme: 'exact',
+    network: CONCORDIUM_TESTNET_CAIP2,
+    amount: postTransferInvoiceB.amountMicroCcd,
+    asset: 'CCD',
+    payTo: postTransferInvoiceB.payTo,
+    maxTimeoutSeconds: 60,
+    extra: { feePayer: sponsor.address },
+  };
+  const partialPayload = await x402Client.createPaymentPayload(2, requirements);
+  const fullPayload: PaymentPayload = {
+    ...partialPayload,
+    accepted: requirements,
+  };
+  const decodedPayloadCheck = inspectConcordiumX402Payload(fullPayload);
+
   let x402TxReceipt: TxReceipt | null = null;
   const invoiceBDecision = await gate.settleInvoice(
     {
       invoice: postTransferInvoiceB,
-      payloadCheck: {
-        asset: 'CCD',
-        amountMicroCcd: postTransferInvoiceB.amountMicroCcd,
-        payTo: postTransferInvoiceB.payTo,
-        hasMemo: false,
-        expiryIso: new Date(Date.now() + 60_000).toISOString(),
-      },
+      payloadCheck: decodedPayloadCheck,
       executeSponsoredSettlement: async () => {
-        const x402Client = new ClientExactScheme(
-          { accountAddress: AccountAddress.fromBase58(ownerA.address), signer: buildBasicAccountSigner(ownerA.privateKeyHex) },
-          { grpcUrl: `${profile.grpcHost}:${profile.grpcPort}`, useTls: true },
-        );
-        const sponsorSigner = toConcordiumFacilitatorSigner(
-          sponsor.address,
-          buildBasicAccountSigner(sponsor.privateKeyHex),
-          { host: profile.grpcHost, port: profile.grpcPort, useTls: true, network: CONCORDIUM_TESTNET_CAIP2 },
-        );
-        const facilitator = new FacilitatorExactScheme({
-          signer: sponsorSigner,
-          requireFinalization: true,
-          finalizationTimeoutMs: 90_000,
-        });
-
-        const requirements: PaymentRequirements = {
-          scheme: 'exact',
-          network: CONCORDIUM_TESTNET_CAIP2,
-          amount: postTransferInvoiceB.amountMicroCcd,
-          asset: 'CCD',
-          payTo: postTransferInvoiceB.payTo,
-          maxTimeoutSeconds: 60,
-          extra: { feePayer: sponsor.address },
-        };
-
-        const partialPayload = await x402Client.createPaymentPayload(2, requirements);
-        const fullPayload: PaymentPayload = {
-          ...partialPayload,
-          accepted: requirements,
-        };
-
         const verifyRes = await facilitator.verify(fullPayload, requirements);
         if (!verifyRes.isValid) {
           return {

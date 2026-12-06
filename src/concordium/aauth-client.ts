@@ -34,7 +34,7 @@ const KNOWN_ISSUER_REFUSAL_REASONS = new Set([
   'hint_mismatch',
   'key_not_bound',
   'key_revoked',
-  'forbidden',
+  'not_eligible',
 ]);
 
 /**
@@ -54,12 +54,11 @@ export function parseRetryAfterSeconds(headerValue: string | null): number | nul
   if (!headerValue) return null;
   const trimmed = headerValue.trim();
   if (/^\d+$/.test(trimmed)) {
-    return Math.min(Number(trimmed), 60);
+    return Number(trimmed);
   }
   const dateMs = Date.parse(trimmed);
   if (!Number.isNaN(dateMs)) {
-    const deltaSec = Math.ceil((dateMs - Date.now()) / 1000);
-    return Math.max(1, Math.min(deltaSec, 60));
+    return Math.max(1, Math.ceil((dateMs - Date.now()) / 1000));
   }
   return null;
 }
@@ -195,9 +194,33 @@ export async function runSameJwtWhoamiProbe(opts: {
     };
   }
 
-  const text = await res.text();
+  let text = '';
+  try {
+    text = await res.text();
+  } catch {
+    return {
+      probe: 'same_jwt_whoami',
+      phase,
+      target: profile.whoamiUrl,
+      requestAt,
+      httpStatus: res.status,
+      upstreamReason: 'response_body_read_error',
+      verdict: 'not_confirmed',
+      jwtSummary,
+      observedBlockHash: null,
+      observedBlockHeight,
+      cacheTtlKnownSeconds: null,
+      note: `HTTP ${res.status} response body read failed when probing ${profile.whoamiUrl}.`,
+    };
+  }
   const accepted = res.status >= 200 && res.status < 300;
-  const verdict = accepted ? 'accepted' : res.status === 429 ? 'rate_limited' : res.status >= 500 ? 'not_confirmed' : 'refused';
+  const verdict = accepted
+    ? 'accepted'
+    : res.status === 429
+      ? 'rate_limited'
+      : res.status === 401 || res.status === 403
+        ? 'refused'
+        : 'not_confirmed';
 
   return {
     probe: 'same_jwt_whoami',
@@ -307,11 +330,19 @@ export async function runPostCacheReenrollProbe(opts: {
   });
   let requestAt = new Date().toISOString();
 
-  // Retry cleanly on warm cache (HTTP 200) or rate-limit (HTTP 429) while honoring Retry-After.
+  // Retry cleanly on warm cache (HTTP 200) or rate-limit (HTTP 429) while strictly respecting Retry-After budget.
+  const MAX_RETRY_WAIT_SEC = 60;
   for (let attempt = 2; attempt <= 3 && (lastResult.httpStatus === 200 || lastResult.httpStatus === 429); attempt += 1) {
-    const backoff = Math.max((lastResult.retryAfterSeconds ?? 10) * 1000, 10_000);
+    if (lastResult.httpStatus === 429 && lastResult.retryAfterSeconds !== null && lastResult.retryAfterSeconds > MAX_RETRY_WAIT_SEC) {
+      console.log(
+        `[AAuth Probe 3] Upstream Retry-After=${lastResult.retryAfterSeconds}s exceeds ${MAX_RETRY_WAIT_SEC}s retry budget; stopping without early retry.`,
+      );
+      break;
+    }
+    const waitSec = lastResult.retryAfterSeconds !== null ? Math.max(lastResult.retryAfterSeconds, 10) : 10;
+    const backoff = waitSec * 1000;
     console.log(
-      `[AAuth Probe 3] Upstream returned HTTP ${lastResult.httpStatus}; honoring backoff (${backoff / 1000}s) before attempt ${attempt}...`,
+      `[AAuth Probe 3] Upstream returned HTTP ${lastResult.httpStatus}; honoring backoff (${waitSec}s) before attempt ${attempt}...`,
     );
     await new Promise((r) => setTimeout(r, backoff));
     requestAt = new Date().toISOString();

@@ -39,7 +39,12 @@ export function planOffboardNextStep(
     };
   }
 
-  const cis8AlreadyRevoked = onChainCis8 === null || onChainCis8.status === 'Revoked';
+  const cis8AlreadyRevoked =
+    (onChainCis8 !== null && onChainCis8.status === 'Revoked') ||
+    (onChainCis8 === null &&
+      op.cis8RevokeTx !== null &&
+      op.cis8RevokeTx.chainStatus === 'finalized' &&
+      op.cis8RevokeTx.executionOutcome === 'success');
   if (!cis8AlreadyRevoked) {
     if (op.cis8RevokeTx && (op.cis8RevokeTx.chainStatus === 'submitted' || op.cis8RevokeTx.chainStatus === 'timeout_unknown')) {
       return {

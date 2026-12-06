@@ -1,6 +1,6 @@
 import { resolve } from 'node:path';
 import { verifyRunLiveOnConcordium } from '../concordium/live-verify';
-import { runFullTestnetDemo } from '../concordium/runner';
+import { reconcileRunState, runFullTestnetDemo } from '../concordium/runner';
 import { loadRunReceiptSync } from '../lib/receipt-loader';
 
 const DEFAULT_RECEIPT_PATH = resolve(process.cwd(), 'data', 'testnet-run-receipt.json');
@@ -21,10 +21,11 @@ async function main(): Promise<void> {
   const jsonFlag = args.includes('--json');
   const receiptArg = readFlagValue(args, '--receipt');
   const runIdArg = readFlagValue(args, '--run');
+  const stateDirArg = readFlagValue(args, '--state-dir');
 
   if (cmd === 'run-testnet-demo') {
     const outPath = receiptArg ? resolve(process.cwd(), receiptArg) : DEFAULT_RECEIPT_PATH;
-    const receipt = await runFullTestnetDemo(outPath);
+    const receipt = await runFullTestnetDemo(outPath, { runId: runIdArg });
     console.log(
       JSON.stringify(
         {
@@ -43,6 +44,18 @@ async function main(): Promise<void> {
         2,
       ),
     );
+    return;
+  }
+
+  if (cmd === 'reconcile') {
+    if (!runIdArg) {
+      throw new Error('reconcile requires --run <run_id>.');
+    }
+    const res = await reconcileRunState({
+      runId: runIdArg,
+      stateDir: stateDirArg ? resolve(process.cwd(), stateDirArg) : undefined,
+    });
+    console.log(JSON.stringify(res, null, 2));
     return;
   }
 
@@ -74,7 +87,9 @@ async function main(): Promise<void> {
     return;
   }
 
-  console.log('Usage: tsx src/cli/index.ts <run-testnet-demo | diagnose | verify-live> [--receipt <path>] [--run <run_id>] [--json]');
+  console.log(
+    'Usage: tsx src/cli/index.ts <run-testnet-demo | reconcile | diagnose | verify-live> [--receipt <path>] [--run <run_id>] [--state-dir <dir>] [--json]',
+  );
 }
 
 main().catch((err) => {
