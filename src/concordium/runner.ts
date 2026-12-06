@@ -761,7 +761,7 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
       sender: ownerA.address,
       sponsor: sponsor.address,
       txHash: invoiceBDecision.txHash,
-      submittedAt: postTransferInvoiceB.acceptedAt,
+      submittedAt: 'unknown',
       chainStatus: 'finalized',
       executionOutcome: 'success',
       rejectReason: null,

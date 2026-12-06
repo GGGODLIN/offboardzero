@@ -323,10 +323,14 @@ export function JudgeConsole({ receipt }: Props) {
               <div>
                 <span className="inline-flex items-center gap-1.5 rounded-md bg-rose-500/15 px-2.5 py-1 text-xs font-semibold text-rose-300 ring-1 ring-rose-500/35">
                   <AlertTriangle className="h-3.5 w-3.5" />
-                  WITHOUT OFFBOARDZERO · GHOST SESSION OPEN
+                  {off.probes.postRevokeSameJwtWhoami.verdict === 'accepted'
+                    ? 'WITHOUT OFFBOARDZERO · GHOST SESSION OPEN'
+                    : `WITHOUT OFFBOARDZERO · PROBE ${off.probes.postRevokeSameJwtWhoami.verdict.toUpperCase()}`}
                 </span>
                 <h3 className="mt-3 text-xl font-bold text-white">
-                  Unmodified AAuth Resource Still Accepts Revoked Agent
+                  {off.probes.postRevokeSameJwtWhoami.verdict === 'accepted'
+                    ? 'Unmodified AAuth Resource Still Accepts Revoked Agent'
+                    : `Unmodified AAuth Resource Probe (${off.probes.postRevokeSameJwtWhoami.verdict})`}
                 </h3>
               </div>
               <div className="mono shrink-0 whitespace-nowrap rounded-xl border border-rose-500/40 bg-rose-500/15 px-3.5 py-2 text-right">

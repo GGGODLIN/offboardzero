@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   closeSync,
   existsSync,
@@ -126,11 +127,17 @@ function parsePersistedState(raw: unknown, src: string): GatePersistedState {
 }
 
 function cloneState(s: GatePersistedState): GatePersistedState {
+  const lifecycle = Object.assign(Object.create(null) as Record<string, BadgeLifecycleEntry>, s.lifecycle);
+  const reservedInvoices = Object.assign(Object.create(null) as Record<string, ReservedInvoiceEntry>, s.reservedInvoices);
   return {
     schemaVersion: '1.0.0',
-    lifecycle: { ...s.lifecycle },
-    reservedInvoices: { ...s.reservedInvoices },
+    lifecycle,
+    reservedInvoices,
   };
+}
+
+function ownGet<T>(map: Record<string, T>, key: string): T | undefined {
+  return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined;
 }
 
 function isPidAlive(pid: number): boolean {
@@ -192,17 +199,20 @@ export class FileGateStateStore implements GateStateStore {
     try {
       const st = statSync(lockPath);
       const ageMs = Date.now() - st.mtimeMs;
-      let ownerDead = false;
+      let canRemove = false;
       try {
         const meta = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: unknown };
-        if (typeof meta.pid === 'number' && !isPidAlive(meta.pid)) {
-          ownerDead = true;
+        // NEVER evict a lock owned by a currently alive PID regardless of lock age.
+        if (typeof meta.pid === 'number') {
+          canRemove = !isPidAlive(meta.pid);
+        } else if (ageMs > this.staleLockMs) {
+          canRemove = true;
         }
       } catch {
-        // Corrupt/empty lock file older than 2s is treated as abandoned
-        if (ageMs > 2_000) ownerDead = true;
+        // Corrupt/unreadable lock file older than staleLockMs is safe to clean up.
+        if (ageMs > this.staleLockMs) canRemove = true;
       }
-      if (ownerDead || ageMs > this.staleLockMs) {
+      if (canRemove) {
         unlinkSync(lockPath);
       }
     } catch {
@@ -213,12 +223,13 @@ export class FileGateStateStore implements GateStateStore {
   private withFileLock<T>(fn: () => T): T {
     mkdirSync(dirname(this.filePath), { recursive: true });
     const lockPath = `${this.filePath}.lock`;
+    const ownerToken = randomUUID();
     const deadline = Date.now() + 5_000;
     let fd: number | null = null;
     while (fd === null) {
       try {
         fd = openSync(lockPath, 'wx', 0o600);
-        writeSync(fd, JSON.stringify({ pid: process.pid, createdAtMs: Date.now() }));
+        writeSync(fd, JSON.stringify({ pid: process.pid, token: ownerToken, createdAtMs: Date.now() }));
       } catch {
         this.tryCleanStaleLock(lockPath);
         if (Date.now() > deadline) {
@@ -232,9 +243,13 @@ export class FileGateStateStore implements GateStateStore {
     } finally {
       closeSync(fd);
       try {
-        unlinkSync(lockPath);
+        // Only unlink if this process still owns the lock token.
+        const current = JSON.parse(readFileSync(lockPath, 'utf8')) as { token?: unknown };
+        if (current.token === ownerToken) {
+          unlinkSync(lockPath);
+        }
       } catch {
-        // ignore if already removed
+        // Lock already removed or unreadable
       }
     }
   }
@@ -381,7 +396,7 @@ export class SponsoredSettlementGate {
     const canonicalBadgeId = buildCanonicalBadgeId(this.profile.genesisHash, this.profile.cis8004, tokenId);
     return this.withBadgeLock(canonicalBadgeId, async () =>
       this.store.mutate((disk) => {
-        const current = disk.lifecycle[canonicalBadgeId];
+        const current = ownGet(disk.lifecycle, canonicalBadgeId);
         if (current?.freezeMode === 'REVOKED_PERMANENT' && freezeMode !== 'REVOKED_PERMANENT') {
           throw new Error(`Cannot transition ${canonicalBadgeId} out of terminal REVOKED_PERMANENT state.`);
         }
@@ -400,11 +415,11 @@ export class SponsoredSettlementGate {
   }
 
   public getLifecycleEntry(canonicalBadgeId: string): BadgeLifecycleEntry | undefined {
-    return this.store.load().lifecycle[canonicalBadgeId];
+    return ownGet(this.store.load().lifecycle, canonicalBadgeId);
   }
 
   public getReservedInvoice(invoiceId: string): ReservedInvoiceEntry | undefined {
-    return this.store.load().reservedInvoices[invoiceId];
+    return ownGet(this.store.load().reservedInvoices, invoiceId);
   }
 
   public listPendingInvoices(): ReservedInvoiceEntry[] {
@@ -440,7 +455,7 @@ export class SponsoredSettlementGate {
 
     return this.withBadgeLock(existing.canonicalBadgeId, async () =>
       this.store.mutate((disk) => {
-        const rec = disk.reservedInvoices[invoiceId];
+        const rec = ownGet(disk.reservedInvoices, invoiceId);
         if (!rec) return { result: null };
         if (rec.status === 'settled') {
           throw new Error(
@@ -556,9 +571,9 @@ export class SponsoredSettlementGate {
           );
         }
 
-        // Quick pre-chain check against current disk state
+        // Quick pre-chain check against current disk state (own properties only)
         const preSnap = this.store.load();
-        const preExisting = preSnap.reservedInvoices[invoice.invoiceId];
+        const preExisting = ownGet(preSnap.reservedInvoices, invoice.invoiceId);
         if (preExisting) {
           if (preExisting.status === 'settled') {
             return makeReceipt(
@@ -579,7 +594,7 @@ export class SponsoredSettlementGate {
           );
         }
 
-        const preEntry = preSnap.lifecycle[derivedCanonical];
+        const preEntry = ownGet(preSnap.lifecycle, derivedCanonical);
         if (preEntry && preEntry.freezeMode !== 'ACTIVE') {
           return makeReceipt(
             'BLOCKED_KILL_LIST',
@@ -693,11 +708,11 @@ export class SponsoredSettlementGate {
           | { kind: 'blocked_freeze'; entry: BadgeLifecycleEntry }
           | { kind: 'already_reserved'; existing: ReservedInvoiceEntry }
         >((disk) => {
-          const freeze = disk.lifecycle[derivedCanonical];
+          const freeze = ownGet(disk.lifecycle, derivedCanonical);
           if (freeze && freeze.freezeMode !== 'ACTIVE') {
             return { result: { kind: 'blocked_freeze', entry: freeze } };
           }
-          const existing = disk.reservedInvoices[invoice.invoiceId];
+          const existing = ownGet(disk.reservedInvoices, invoice.invoiceId);
           if (existing) {
             return { result: { kind: 'already_reserved', existing } };
           }
@@ -738,16 +753,22 @@ export class SponsoredSettlementGate {
         try {
           const exec = await executeSponsoredSettlement();
           if (exec.success && exec.txHash) {
-            this.store.mutate((disk) => {
+            const finalTxHash = exec.txHash;
+            const settledTxHash = this.store.mutate((disk) => {
+              const cur = ownGet(disk.reservedInvoices, invoice.invoiceId);
+              // Terminal `settled` record is immutable: never overwrite an already-settled txHash!
+              if (cur?.status === 'settled' && cur.txHash) {
+                return { result: cur.txHash };
+              }
               disk.reservedInvoices[invoice.invoiceId] = {
                 invoiceId: invoice.invoiceId,
                 canonicalBadgeId: derivedCanonical,
                 status: 'settled',
-                txHash: exec.txHash,
+                txHash: finalTxHash,
                 expiryIso: payloadCheck.expiryIso ?? null,
                 updatedAt: new Date().toISOString(),
               };
-              return { nextState: disk, result: undefined };
+              return { nextState: disk, result: finalTxHash };
             });
             return makeReceipt(
               'SETTLED_FINALIZED',
@@ -759,14 +780,14 @@ export class SponsoredSettlementGate {
                 checkedAtBlockHeight: exec.blockHeight ?? h,
                 sponsorSignAttempted: true,
                 submitAttempted: true,
-                txHash: exec.txHash,
+                txHash: settledTxHash,
               },
             );
           }
 
           if (exec.preSubmitRejected && !exec.txHash && !exec.timedOutAfterBroadcast) {
             this.store.mutate((disk) => {
-              if (disk.reservedInvoices[invoice.invoiceId]?.status === 'in_flight') {
+              if (ownGet(disk.reservedInvoices, invoice.invoiceId)?.status === 'in_flight') {
                 delete disk.reservedInvoices[invoice.invoiceId];
                 return { nextState: disk, result: undefined };
               }
@@ -787,7 +808,7 @@ export class SponsoredSettlementGate {
           }
 
           this.store.mutate((disk) => {
-            if (disk.reservedInvoices[invoice.invoiceId]?.status !== 'settled') {
+            if (ownGet(disk.reservedInvoices, invoice.invoiceId)?.status !== 'settled') {
               disk.reservedInvoices[invoice.invoiceId] = {
                 invoiceId: invoice.invoiceId,
                 canonicalBadgeId: derivedCanonical,
@@ -815,7 +836,7 @@ export class SponsoredSettlementGate {
           );
         } catch (err) {
           this.store.mutate((disk) => {
-            if (disk.reservedInvoices[invoice.invoiceId]?.status !== 'settled') {
+            if (ownGet(disk.reservedInvoices, invoice.invoiceId)?.status !== 'settled') {
               disk.reservedInvoices[invoice.invoiceId] = {
                 invoiceId: invoice.invoiceId,
                 canonicalBadgeId: derivedCanonical,

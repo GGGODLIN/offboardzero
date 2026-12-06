@@ -682,6 +682,32 @@ describe('SponsoredSettlementGate persistence, safety, and reconciliation invari
       await gateA.setFreezeMode('9999', 'FROZEN_TRANSFERRING', 'Unrelated badge in Process A');
       const verifyGate = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-merge', new FileGateStateStore(mergeFile));
       expect(verifyGate.getLifecycleEntry(canonical)?.freezeMode).toBe('REVOKED_PERMANENT');
+      // Prototype property names like "constructor" must never appear as reserved invoices
+      expect(verifyGate.getReservedInvoice('constructor')).toBeUndefined();
+      expect(verifyGate.getLifecycleEntry('toString')).toBeUndefined();
+
+      // Terminal `settled` txHash is immutable even if another callback returns a different txHash
+      const immFile = join(dir, 'imm-settled.json');
+      const immGateA = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-imm', new FileGateStateStore(immFile));
+      const immGateB = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-imm', new FileGateStateStore(immFile));
+      const immInv = makeInvoice({ invoiceId: 'inv-imm' });
+      const resImm = await immGateA.settleInvoice(
+        {
+          invoice: immInv,
+          payloadCheck: makePayloadCheck(immInv),
+          executeSponsoredSettlement: async () => {
+            // Simulate concurrent reconciliation settling the invoice to txHash "aa..." while callback runs
+            await immGateB.reconcilePendingInvoice('inv-imm', {
+              resolution: 'finalized_success',
+              txHash: 'aa'.repeat(32),
+            });
+            return { success: true, txHash: 'ff'.repeat(32), blockHeight: 200 };
+          },
+        },
+        makeLookup(baseAgent),
+      );
+      expect(resImm.txHash).toBe('aa'.repeat(32));
+      expect(immGateA.getReservedInvoice('inv-imm')?.txHash).toBe('aa'.repeat(32));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
