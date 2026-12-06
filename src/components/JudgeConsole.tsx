@@ -137,7 +137,9 @@ export function JudgeConsole({ receipt }: Props) {
         <div className="flex shrink-0 flex-col items-start gap-2 md:items-end">
           <button
             type="button"
-            onClick={handleLiveVerify}
+            onClick={() => {
+              void handleLiveVerify();
+            }}
             disabled={verifying}
             data-testid="live-verify-button"
             className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-slate-950 shadow-lg shadow-emerald-500/20 transition hover:bg-emerald-400 disabled:opacity-60"
