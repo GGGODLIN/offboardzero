@@ -102,37 +102,41 @@ export async function reconcileRunState(opts: {
   const reconciled: Array<{ invoiceId: string; action: string; txHash: string | null }> = [];
 
   for (const rec of pending) {
-    if (rec.txHash) {
-      const fin = await readTxFinality(grpc, rec.txHash, 15_000);
-      if (fin.finalized && fin.outcome === 'success') {
-        await gate.reconcilePendingInvoice(rec.invoiceId, { resolution: 'finalized_success', txHash: rec.txHash });
-        reconciled.push({ invoiceId: rec.invoiceId, action: 'marked_settled', txHash: rec.txHash });
-        continue;
-      }
-      if (fin.finalized && fin.outcome === 'failed') {
-        await gate.reconcilePendingInvoice(rec.invoiceId, { resolution: 'confirmed_failed_or_expired' });
-        reconciled.push({ invoiceId: rec.invoiceId, action: 'released_confirmed_failed', txHash: rec.txHash });
-        continue;
-      }
+    if (!rec.txHash) {
+      // Never auto-release an in_flight reservation that lacks a txHash: a broadcast may have occurred before crash.
+      reconciled.push({ invoiceId: rec.invoiceId, action: 'kept_pending_missing_tx_hash_manual_audit', txHash: null });
+      continue;
     }
-    if (rec.expiryIso && Date.now() > Date.parse(rec.expiryIso) + 30_000) {
+
+    const fin = await readTxFinality(grpc, rec.txHash, 15_000);
+    if (fin.finalized && fin.outcome === 'success') {
+      await gate.reconcilePendingInvoice(rec.invoiceId, { resolution: 'finalized_success', txHash: rec.txHash });
+      reconciled.push({ invoiceId: rec.invoiceId, action: 'marked_settled', txHash: rec.txHash });
+      continue;
+    }
+    if (fin.finalized && fin.outcome === 'failed') {
       await gate.reconcilePendingInvoice(rec.invoiceId, { resolution: 'confirmed_failed_or_expired' });
-      reconciled.push({ invoiceId: rec.invoiceId, action: 'released_confirmed_expired', txHash: rec.txHash });
+      reconciled.push({ invoiceId: rec.invoiceId, action: 'released_confirmed_failed', txHash: rec.txHash });
+      continue;
+    }
+    if (fin.chainStatus === 'committed' || fin.chainStatus === 'received') {
+      // Never release a committed or received tx based on local clock expiry — it can still finalize on-chain!
+      reconciled.push({ invoiceId: rec.invoiceId, action: `kept_pending_${fin.chainStatus}`, txHash: rec.txHash });
+      continue;
+    }
+    if (fin.chainStatus === 'absent' && rec.expiryIso && Date.now() > Date.parse(rec.expiryIso) + 60_000) {
+      await gate.reconcilePendingInvoice(rec.invoiceId, { resolution: 'confirmed_failed_or_expired' });
+      reconciled.push({ invoiceId: rec.invoiceId, action: 'released_confirmed_absent_and_expired', txHash: rec.txHash });
     } else {
-      reconciled.push({ invoiceId: rec.invoiceId, action: 'kept_pending_until_finality_or_expiry', txHash: rec.txHash });
+      reconciled.push({ invoiceId: rec.invoiceId, action: 'kept_pending_until_finality_or_absent_expiry', txHash: rec.txHash });
     }
   }
   return { runId: opts.runId, reconciled };
 }
 
-export async function runFullTestnetDemo(
-  outputReceiptPath: string,
-  opts: { runId?: string } = {},
-): Promise<RunReceipt> {
+export async function runFullTestnetDemo(outputReceiptPath: string): Promise<RunReceipt> {
   const profile = TESTNET_PROFILE;
-  const runId =
-    opts.runId ??
-    `offboardzero-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}-${randomUUID().slice(0, 6)}`;
+  const runId = `offboardzero-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}-${randomUUID().slice(0, 6)}`;
   const { ownerA, ownerB, sponsor } = loadDisposableTestnetAccounts();
 
   const stateDir = process.env.OFFBOARDZERO_STATE_DIR ?? resolve(process.cwd(), '.scratch', 'offboardzero', 'state');
@@ -142,10 +146,6 @@ export async function runFullTestnetDemo(
   const grpc = getSharedGrpcClient(profile);
   const mcp = new AgentRegistryMcpClient(profile);
   const chainReader = createLiveChainReader(grpc, mcp);
-  if (opts.runId) {
-    // Reconcile any persisted in-flight reservations before resuming an existing runId.
-    await reconcileRunState({ runId, stateDir });
-  }
   const gate = new SponsoredSettlementGate(profile, runId, new FileGateStateStore(gateStatePath));
 
   console.log(`[OffboardZero] Starting live Concordium Testnet run ${runId}`);
@@ -730,8 +730,36 @@ export async function runFullTestnetDemo(
     chainReader,
   );
 
-  if (invoiceBDecision.decision !== 'SETTLED_FINALIZED' || !x402TxReceipt) {
+  if (invoiceBDecision.decision !== 'SETTLED_FINALIZED') {
     throw new Error(`Expected Invoice B SETTLED_FINALIZED, got ${invoiceBDecision.decision}: ${invoiceBDecision.explanation}`);
+  }
+  if (!x402TxReceipt && invoiceBDecision.txHash) {
+    const fin = await waitForTxFinalized(grpc, invoiceBDecision.txHash, 30_000);
+    const urls = buildExplorerUrls(profile, invoiceBDecision.txHash);
+    x402TxReceipt = {
+      runId,
+      step: 'X402_SPONSORED_SETTLEMENT',
+      source: 'x402_facilitator',
+      networkGenesis: profile.genesisHash,
+      rpcEndpoint: `${profile.grpcHost}:${profile.grpcPort}`,
+      sender: ownerA.address,
+      sponsor: sponsor.address,
+      txHash: invoiceBDecision.txHash,
+      submittedAt: invoiceBDecision.killListCheckedAt,
+      chainStatus: fin.finalized ? 'finalized' : 'timeout_unknown',
+      executionOutcome: fin.outcome,
+      rejectReason: fin.rejectReason,
+      blockHash: fin.blockHash,
+      blockHeight: fin.blockHeight,
+      observedAt: new Date().toISOString(),
+      explorerUrl: urls.explorerUrl,
+      ccdscanUrl: urls.ccdscanUrl,
+      readbackConfirmed: fin.finalized && fin.outcome === 'success',
+      readbackDetail: `Reconstructed finalized x402 V1 settlement (${invoiceBDecision.txHash.slice(0, 12)}...)`,
+    };
+  }
+  if (!x402TxReceipt) {
+    throw new Error('Invoice B reported SETTLED_FINALIZED without a finalized transaction receipt.');
   }
   postTransferInvoiceB.status = 'settled';
   console.log(`[B.5] Post-Transfer Invoice B: ${invoiceBDecision.decision} (x402 tx=${invoiceBDecision.txHash})`);

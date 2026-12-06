@@ -309,10 +309,15 @@ export class AgentRegistryMcpClient {
           const kind = String(rec.event_name ?? rec.event_type ?? rec.kind ?? rec.type ?? '').toLowerCase();
           if (kind.includes('transfer')) {
             const rawBh = rec.block_height ?? rec.blockHeight ?? rec.height;
-            const bh = typeof rawBh === 'number' || typeof rawBh === 'string' ? Number(rawBh) : NaN;
+            const bh =
+              typeof rawBh === 'number'
+                ? rawBh
+                : typeof rawBh === 'string' && /^\d+$/.test(rawBh.trim())
+                  ? Number(rawBh.trim())
+                  : NaN;
             const txHash = asStringOrNull(rec.tx_hash ?? rec.txHash);
             const evIdx = rec.event_index ?? rec.eventIndex ?? 0;
-            if (!Number.isFinite(bh) || bh < 0) {
+            if (!Number.isInteger(bh) || bh < 0) {
               malformedTransferReason = 'malformed_transfer_event_missing_block_height';
               break;
             }

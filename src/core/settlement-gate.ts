@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type {
   BadgeLifecycleEntry,
@@ -20,7 +20,142 @@ export interface GatePersistedState {
 
 export interface GateStateStore {
   load(): GatePersistedState;
-  save(state: GatePersistedState): void;
+  save(state: GatePersistedState, deletedInvoiceIds?: string[]): void;
+}
+
+const VALID_FREEZE_MODES = new Set<FreezeMode>([
+  'ACTIVE',
+  'FROZEN_OFFBOARDING',
+  'REVOKED_PERMANENT',
+  'FROZEN_TRANSFERRING',
+]);
+
+const VALID_RESERVATION_STATUSES = new Set<ReservedInvoiceEntry['status']>([
+  'in_flight',
+  'settled',
+  'pending_reconcile',
+]);
+
+function validateLifecycleEntry(key: string, val: unknown, src: string): BadgeLifecycleEntry {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) {
+    throw new Error(`Corrupt gate state (${src}): lifecycle["${key}"] must be an object.`);
+  }
+  const r = val as Record<string, unknown>;
+  if (
+    typeof r.canonicalBadgeId !== 'string' ||
+    typeof r.tokenId !== 'string' ||
+    (r.network !== 'testnet' && r.network !== 'mainnet') ||
+    typeof r.freezeMode !== 'string' ||
+    !VALID_FREEZE_MODES.has(r.freezeMode as FreezeMode) ||
+    typeof r.reason !== 'string' ||
+    typeof r.updatedAt !== 'string'
+  ) {
+    throw new Error(`Corrupt gate state (${src}): invalid lifecycle entry for "${key}".`);
+  }
+  return {
+    canonicalBadgeId: r.canonicalBadgeId,
+    tokenId: r.tokenId,
+    network: r.network,
+    freezeMode: r.freezeMode as FreezeMode,
+    reason: r.reason,
+    updatedAt: r.updatedAt,
+  };
+}
+
+function validateReservedEntry(key: string, val: unknown, src: string): ReservedInvoiceEntry {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) {
+    throw new Error(`Corrupt gate state (${src}): reservedInvoices["${key}"] must be an object.`);
+  }
+  const r = val as Record<string, unknown>;
+  if (
+    typeof r.invoiceId !== 'string' ||
+    typeof r.canonicalBadgeId !== 'string' ||
+    typeof r.status !== 'string' ||
+    !VALID_RESERVATION_STATUSES.has(r.status as ReservedInvoiceEntry['status']) ||
+    (r.txHash !== null && typeof r.txHash !== 'string') ||
+    (r.expiryIso !== null && typeof r.expiryIso !== 'string') ||
+    typeof r.updatedAt !== 'string'
+  ) {
+    throw new Error(`Corrupt gate state (${src}): invalid reservedInvoice entry for "${key}".`);
+  }
+  return {
+    invoiceId: r.invoiceId,
+    canonicalBadgeId: r.canonicalBadgeId,
+    status: r.status as ReservedInvoiceEntry['status'],
+    txHash: r.txHash,
+    expiryIso: r.expiryIso,
+    updatedAt: r.updatedAt,
+  };
+}
+
+function parsePersistedState(raw: unknown, src: string): GatePersistedState {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`Corrupt gate state (${src}): expected JSON object.`);
+  }
+  const rec = raw as Record<string, unknown>;
+  if (rec.schemaVersion !== '1.0.0') {
+    throw new Error(`Unsupported gate state schemaVersion "${String(rec.schemaVersion)}" in ${src}.`);
+  }
+  if (!rec.lifecycle || typeof rec.lifecycle !== 'object' || Array.isArray(rec.lifecycle)) {
+    throw new Error(`Corrupt gate state (${src}): missing lifecycle map.`);
+  }
+  if (!rec.reservedInvoices || typeof rec.reservedInvoices !== 'object' || Array.isArray(rec.reservedInvoices)) {
+    throw new Error(`Corrupt gate state (${src}): missing reservedInvoices map.`);
+  }
+
+  const lifecycle: Record<string, BadgeLifecycleEntry> = {};
+  for (const [k, v] of Object.entries(rec.lifecycle as Record<string, unknown>)) {
+    lifecycle[k] = validateLifecycleEntry(k, v, src);
+  }
+  const reservedInvoices: Record<string, ReservedInvoiceEntry> = {};
+  for (const [k, v] of Object.entries(rec.reservedInvoices as Record<string, unknown>)) {
+    reservedInvoices[k] = validateReservedEntry(k, v, src);
+  }
+  return { schemaVersion: '1.0.0', lifecycle, reservedInvoices };
+}
+
+/**
+ * Monotonic merge between disk state and incoming snapshot so concurrent processes
+ * (e.g. reconcile vs emergency offboard) can NEVER clobber `REVOKED_PERMANENT` or `settled`.
+ */
+function mergeMonotonicState(
+  disk: GatePersistedState,
+  incoming: GatePersistedState,
+  deletedInvoiceIds: string[],
+): GatePersistedState {
+  const deletedSet = new Set(deletedInvoiceIds);
+  const mergedLifecycle: Record<string, BadgeLifecycleEntry> = { ...disk.lifecycle };
+  for (const [k, v] of Object.entries(incoming.lifecycle)) {
+    const prev = mergedLifecycle[k];
+    if (prev?.freezeMode === 'REVOKED_PERMANENT') {
+      continue;
+    }
+    if (!prev || v.freezeMode === 'REVOKED_PERMANENT' || v.updatedAt >= prev.updatedAt) {
+      mergedLifecycle[k] = v;
+    }
+  }
+
+  const mergedInvoices: Record<string, ReservedInvoiceEntry> = { ...disk.reservedInvoices };
+  for (const delId of deletedSet) {
+    if (mergedInvoices[delId]?.status !== 'settled') {
+      delete mergedInvoices[delId];
+    }
+  }
+  for (const [k, v] of Object.entries(incoming.reservedInvoices)) {
+    const prev = mergedInvoices[k];
+    if (prev?.status === 'settled') {
+      continue;
+    }
+    if (!prev || v.status === 'settled' || v.updatedAt >= prev.updatedAt) {
+      mergedInvoices[k] = v;
+    }
+  }
+
+  return {
+    schemaVersion: '1.0.0',
+    lifecycle: mergedLifecycle,
+    reservedInvoices: mergedInvoices,
+  };
 }
 
 export class InMemoryGateStateStore implements GateStateStore {
@@ -38,19 +173,15 @@ export class InMemoryGateStateStore implements GateStateStore {
     };
   }
 
-  public save(state: GatePersistedState): void {
-    this.snapshot = {
-      schemaVersion: '1.0.0',
-      lifecycle: { ...state.lifecycle },
-      reservedInvoices: { ...state.reservedInvoices },
-    };
+  public save(state: GatePersistedState, deletedInvoiceIds: string[] = []): void {
+    this.snapshot = mergeMonotonicState(this.snapshot, state, deletedInvoiceIds);
   }
 }
 
 /**
- * Atomic file-backed state store (temp file + rename).
- * Only initializes an empty state when the file does not exist; any corrupt or
- * incompatible existing file throws immediately so terminal freezes are never wiped.
+ * Lockfile-protected atomic file-backed state store (exclusive `.lock` + monotonic disk merge
+ * + temp-file rename). Validates every entry on load; concurrent writers never lose
+ * `REVOKED_PERMANENT` or `settled` terminal entries.
  */
 export class FileGateStateStore implements GateStateStore {
   private readonly filePath: string;
@@ -64,31 +195,45 @@ export class FileGateStateStore implements GateStateStore {
       return { schemaVersion: '1.0.0', lifecycle: {}, reservedInvoices: {} };
     }
     const raw: unknown = JSON.parse(readFileSync(this.filePath, 'utf8'));
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      throw new Error(`Corrupt gate state file (${this.filePath}): expected JSON object.`);
-    }
-    const rec = raw as Record<string, unknown>;
-    if (rec.schemaVersion !== '1.0.0') {
-      throw new Error(`Unsupported gate state schemaVersion "${String(rec.schemaVersion)}" in ${this.filePath}.`);
-    }
-    if (!rec.lifecycle || typeof rec.lifecycle !== 'object' || Array.isArray(rec.lifecycle)) {
-      throw new Error(`Corrupt gate state file (${this.filePath}): missing lifecycle map.`);
-    }
-    if (!rec.reservedInvoices || typeof rec.reservedInvoices !== 'object' || Array.isArray(rec.reservedInvoices)) {
-      throw new Error(`Corrupt gate state file (${this.filePath}): missing reservedInvoices map.`);
-    }
-    return {
-      schemaVersion: '1.0.0',
-      lifecycle: rec.lifecycle as Record<string, BadgeLifecycleEntry>,
-      reservedInvoices: rec.reservedInvoices as Record<string, ReservedInvoiceEntry>,
-    };
+    return parsePersistedState(raw, this.filePath);
   }
 
-  public save(state: GatePersistedState): void {
+  private withFileLock<T>(fn: () => T): T {
     mkdirSync(dirname(this.filePath), { recursive: true });
-    const tmpPath = `${this.filePath}.tmp-${process.pid}-${Date.now()}`;
-    writeFileSync(tmpPath, `${JSON.stringify(state, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-    renameSync(tmpPath, this.filePath);
+    const lockPath = `${this.filePath}.lock`;
+    const deadline = Date.now() + 5_000;
+    let fd: number | null = null;
+    while (fd === null) {
+      try {
+        fd = openSync(lockPath, 'wx', 0o600);
+      } catch {
+        if (Date.now() > deadline) {
+          throw new Error(`Timed out acquiring gate state file lock (${lockPath}).`);
+        }
+        // Brief synchronous spin-yield via Atomics.wait
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+      }
+    }
+    try {
+      return fn();
+    } finally {
+      closeSync(fd);
+      try {
+        unlinkSync(lockPath);
+      } catch {
+        // ignore if already removed
+      }
+    }
+  }
+
+  public save(state: GatePersistedState, deletedInvoiceIds: string[] = []): void {
+    this.withFileLock(() => {
+      const disk = this.load();
+      const merged = mergeMonotonicState(disk, state, deletedInvoiceIds);
+      const tmpPath = `${this.filePath}.tmp-${process.pid}-${Date.now()}`;
+      writeFileSync(tmpPath, `${JSON.stringify(merged, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+      renameSync(tmpPath, this.filePath);
+    });
   }
 }
 
@@ -104,7 +249,6 @@ export interface SettlementExecutionResult {
   success: boolean;
   txHash: string | null;
   blockHeight: number | null;
-  /** True ONLY when failure is proven to have happened BEFORE any broadcast (e.g. local verify failure). */
   preSubmitRejected?: boolean;
   timedOutAfterBroadcast?: boolean;
   errorReason?: string;
@@ -112,7 +256,6 @@ export interface SettlementExecutionResult {
 
 export interface SettlementPaymentRequest {
   invoice: InvoiceSnapshot;
-  /** Verified payload fields extracted from the exact transaction being sponsored (bound to invoice inside the gate). */
   payloadCheck: DecodedSponsoredPayloadCheck;
   executeSponsoredSettlement: () => Promise<SettlementExecutionResult>;
 }
@@ -129,18 +272,20 @@ export interface ChainStateLookup {
 }
 
 /**
- * Creates a new versioned invoice ONLY from a confirmed halted invoice (never from a settled or open invoice).
+ * Creates a new versioned invoice ONLY from a confirmed halted invoice with a required
+ * `SponsoredSettlementGate` check confirming no settled or pending reservation exists.
  */
 export function reassignInvoiceCreditor(
   haltedInvoice: InvoiceSnapshot,
   opts: {
+    gate: SponsoredSettlementGate;
     newInvoiceId: string;
     newOwnerAccount: string;
     newAgentWallet: string;
     newCustodyEpochTransferBlock: number | null;
+    newCustodyEpochEventId?: string | null;
     acceptedAtBlockHeight: number | null;
     reassignedAt?: string;
-    gate?: SponsoredSettlementGate;
   },
 ): { supersededOriginal: InvoiceSnapshot; reassignedInvoice: InvoiceSnapshot } {
   if (haltedInvoice.status !== 'halted') {
@@ -148,13 +293,11 @@ export function reassignInvoiceCreditor(
       `Cannot reassign invoice ${haltedInvoice.invoiceId}: status must be "halted" (observed "${String(haltedInvoice.status)}").`,
     );
   }
-  if (opts.gate) {
-    const reserved = opts.gate.getReservedInvoice(haltedInvoice.invoiceId);
-    if (reserved) {
-      throw new Error(
-        `Cannot reassign invoice ${haltedInvoice.invoiceId}: reservation already exists in state "${reserved.status}".`,
-      );
-    }
+  const reserved = opts.gate.getReservedInvoice(haltedInvoice.invoiceId);
+  if (reserved) {
+    throw new Error(
+      `Cannot reassign invoice ${haltedInvoice.invoiceId}: reservation already exists in state "${reserved.status}".`,
+    );
   }
   const supersededOriginal: InvoiceSnapshot = {
     ...haltedInvoice,
@@ -168,6 +311,7 @@ export function reassignInvoiceCreditor(
     ownerAtAcceptance: opts.newOwnerAccount,
     agentWalletAtAcceptance: opts.newAgentWallet,
     custodyEpochTransferBlock: opts.newCustodyEpochTransferBlock,
+    ...(opts.newCustodyEpochEventId !== undefined ? { custodyEpochEventId: opts.newCustodyEpochEventId } : {}),
     acceptedAtBlockHeight: opts.acceptedAtBlockHeight,
     acceptedAt: opts.reassignedAt ?? new Date().toISOString(),
     status: 'open',
@@ -177,14 +321,6 @@ export function reassignInvoiceCreditor(
   return { supersededOriginal, reassignedInvoice };
 }
 
-/**
- * Single persistent enforcement boundary wrapping `@x402/concordium` sponsor signing & submission.
- * - Persists freeze modes & invoice reservations atomically before signing (survives restarts).
- * - Treats both `REVOKED_PERMANENT` and `settled` invoice reservations as irreversible terminal states.
- * - Serializes freeze/offboard/transfer mutations and settlements per derived canonicalBadgeId.
- * - Guards cross-badge invoice replay with synchronous atomic reservation before any `await`.
- * - Enforces owner, wallet, decoded payload match, memo prohibition, and tri-state custody-epoch equality.
- */
 export class SponsoredSettlementGate {
   private readonly profile: NetworkProfile;
   private readonly runId: string;
@@ -198,21 +334,31 @@ export class SponsoredSettlementGate {
     this.profile = profile;
     this.runId = runId;
     this.store = store;
-    const loaded = store.load();
+    this.reloadFromStore();
+  }
+
+  private reloadFromStore(): void {
+    const loaded = this.store.load();
+    this.lifecycle.clear();
     for (const [k, v] of Object.entries(loaded.lifecycle)) {
       this.lifecycle.set(k, v);
     }
+    this.reservedInvoices.clear();
     for (const [k, v] of Object.entries(loaded.reservedInvoices)) {
       this.reservedInvoices.set(k, v);
     }
   }
 
-  private persist(): void {
-    this.store.save({
-      schemaVersion: '1.0.0',
-      lifecycle: Object.fromEntries(this.lifecycle.entries()),
-      reservedInvoices: Object.fromEntries(this.reservedInvoices.entries()),
-    });
+  private persist(deletedInvoiceIds: string[] = []): void {
+    this.store.save(
+      {
+        schemaVersion: '1.0.0',
+        lifecycle: Object.fromEntries(this.lifecycle.entries()),
+        reservedInvoices: Object.fromEntries(this.reservedInvoices.entries()),
+      },
+      deletedInvoiceIds,
+    );
+    this.reloadFromStore();
   }
 
   private async withBadgeLock<T>(canonicalBadgeId: string, fn: () => Promise<T>): Promise<T> {
@@ -241,6 +387,7 @@ export class SponsoredSettlementGate {
   ): Promise<BadgeLifecycleEntry> {
     const canonicalBadgeId = buildCanonicalBadgeId(this.profile.genesisHash, this.profile.cis8004, tokenId);
     return this.withBadgeLock(canonicalBadgeId, async () => {
+      this.reloadFromStore();
       const current = this.lifecycle.get(canonicalBadgeId);
       if (current?.freezeMode === 'REVOKED_PERMANENT' && freezeMode !== 'REVOKED_PERMANENT') {
         throw new Error(`Cannot transition ${canonicalBadgeId} out of terminal REVOKED_PERMANENT state.`);
@@ -255,25 +402,29 @@ export class SponsoredSettlementGate {
       };
       this.lifecycle.set(canonicalBadgeId, entry);
       this.persist();
-      return entry;
+      return this.lifecycle.get(canonicalBadgeId) ?? entry;
     });
   }
 
   public getLifecycleEntry(canonicalBadgeId: string): BadgeLifecycleEntry | undefined {
+    this.reloadFromStore();
     return this.lifecycle.get(canonicalBadgeId);
   }
 
   public getReservedInvoice(invoiceId: string): ReservedInvoiceEntry | undefined {
+    this.reloadFromStore();
     return this.reservedInvoices.get(invoiceId);
   }
 
   public listPendingInvoices(): ReservedInvoiceEntry[] {
+    this.reloadFromStore();
     return [...this.reservedInvoices.values()].filter(
       (r) => r.status === 'pending_reconcile' || r.status === 'in_flight',
     );
   }
 
   public countInFlightForBadge(canonicalBadgeId: string): number {
+    this.reloadFromStore();
     let count = 0;
     for (const rec of this.reservedInvoices.values()) {
       if (rec.canonicalBadgeId !== canonicalBadgeId) continue;
@@ -284,22 +435,18 @@ export class SponsoredSettlementGate {
     return count;
   }
 
-  /**
-   * Reconciles a persisted `pending_reconcile` or `in_flight` invoice using verified on-chain
-   * finality or confirmed transaction expiry.
-   * - `settled` is an irreversible terminal state (cannot be deleted or overwritten).
-   * - If a txHash was already recorded, `finalized_success` must match it (no silent hash overwrite).
-   */
   public async reconcilePendingInvoice(
     invoiceId: string,
     outcome:
       | { resolution: 'finalized_success'; txHash: string }
       | { resolution: 'confirmed_failed_or_expired' },
   ): Promise<ReservedInvoiceEntry | null> {
+    this.reloadFromStore();
     const existing = this.reservedInvoices.get(invoiceId);
     if (!existing) return null;
 
     return this.withBadgeLock(existing.canonicalBadgeId, async () => {
+      this.reloadFromStore();
       const rec = this.reservedInvoices.get(invoiceId);
       if (!rec) return null;
       if (rec.status === 'settled') {
@@ -319,10 +466,10 @@ export class SponsoredSettlementGate {
         };
         this.reservedInvoices.set(invoiceId, updated);
         this.persist();
-        return updated;
+        return this.reservedInvoices.get(invoiceId) ?? updated;
       }
       this.reservedInvoices.delete(invoiceId);
-      this.persist();
+      this.persist([invoiceId]);
       return null;
     });
   }
@@ -392,6 +539,8 @@ export class SponsoredSettlementGate {
 
     try {
       return await this.withBadgeLock(derivedCanonical, async () => {
+        this.reloadFromStore();
+
         if (payloadCheck.hasMemo) {
           return makeReceipt(
             'BLOCKED_MEMO_FORBIDDEN',
@@ -479,6 +628,8 @@ export class SponsoredSettlementGate {
 
         const currentEpochBlock =
           agent.custodyEpoch.state === 'transferred' ? agent.custodyEpoch.lastTransferBlockHeight : null;
+        const currentEpochEventId =
+          agent.custodyEpoch.state === 'transferred' ? (agent.custodyEpoch.lastTransferEventId ?? null) : null;
 
         if (agent.ownerAccount !== invoice.ownerAtAcceptance) {
           return makeReceipt(
@@ -493,10 +644,14 @@ export class SponsoredSettlementGate {
           );
         }
 
-        if (currentEpochBlock !== invoice.custodyEpochTransferBlock) {
+        const eventIdMismatch =
+          invoice.custodyEpochEventId !== undefined &&
+          currentEpochEventId !== invoice.custodyEpochEventId;
+
+        if (currentEpochBlock !== invoice.custodyEpochTransferBlock || eventIdMismatch) {
           return makeReceipt(
             'HALTED_EPOCH_CHANGED',
-            `Badge custody epoch changed (accepted epoch ${String(invoice.custodyEpochTransferBlock)} != current epoch ${String(currentEpochBlock)}). Halted to prevent post-round-trip mispayment.`,
+            `Badge custody epoch changed (accepted epoch ${String(invoice.custodyEpochTransferBlock)}/${String(invoice.custodyEpochEventId ?? 'none')} != current epoch ${String(currentEpochBlock)}/${String(currentEpochEventId ?? 'none')}). Halted to prevent post-round-trip mispayment.`,
             {
               ownerBeforeSettlement: agent.ownerAccount,
               walletBeforeSettlement: agent.agentWallet,
@@ -571,7 +726,7 @@ export class SponsoredSettlementGate {
 
           if (exec.preSubmitRejected && !exec.txHash && !exec.timedOutAfterBroadcast) {
             this.reservedInvoices.delete(invoice.invoiceId);
-            this.persist();
+            this.persist([invoice.invoiceId]);
             return makeReceipt(
               'BLOCKED_CHAIN_UNCONFIRMED',
               `Sponsored settlement rejected before broadcast: ${exec.errorReason ?? 'pre-submit validation failed'}.`,

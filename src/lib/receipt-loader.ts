@@ -7,9 +7,52 @@ import type {
   InvoiceSnapshot,
   RedactedJwtSummary,
   RunReceipt,
+  SettlementDecisionCode,
   SettlementDecisionReceipt,
+  TxChainStatus,
   TxReceipt,
+  TxStepName,
+  VerifyConcordiumResult,
 } from '@/core';
+
+const VALID_TX_STEPS = new Set<TxStepName>([
+  'CIS8_REGISTER',
+  'CIS8004_REGISTER',
+  'CIS8_REVOKE',
+  'CIS8004_REVOKE',
+  'CIS8004_TRANSFER',
+  'CIS8004_SET_WALLET',
+  'X402_SPONSORED_SETTLEMENT',
+]);
+const VALID_TX_CHAIN_STATUS = new Set<TxChainStatus>(['submitted', 'finalized', 'rejected', 'timeout_unknown']);
+const VALID_EXECUTION_OUTCOMES = new Set<TxReceipt['executionOutcome']>(['success', 'failed', 'unknown']);
+const VALID_PROBES = new Set<AauthProbeObservation['probe']>([
+  'same_jwt_whoami',
+  'direct_chain_verify',
+  'fresh_reenroll_post_cache',
+]);
+const VALID_PHASES = new Set<AauthProbeObservation['phase']>(['pre_revoke', 'post_revoke', 'post_cache_window']);
+const VALID_VERDICTS = new Set<AauthProbeObservation['verdict']>(['accepted', 'refused', 'not_confirmed', 'rate_limited']);
+const VALID_DECISIONS = new Set<SettlementDecisionCode>([
+  'SETTLED_FINALIZED',
+  'BLOCKED_KILL_LIST',
+  'HALTED_OWNER_CHANGED',
+  'HALTED_EPOCH_CHANGED',
+  'HALTED_WALLET_CLEARED',
+  'HALTED_WALLET_MISMATCH',
+  'HALTED_BADGE_INACTIVE',
+  'BLOCKED_MEMO_FORBIDDEN',
+  'BLOCKED_PAYLOAD_MISMATCH',
+  'BLOCKED_CHAIN_UNCONFIRMED',
+  'PENDING_RECONCILE',
+]);
+const VALID_INVOICE_STATUSES = new Set<NonNullable<InvoiceSnapshot['status']>>([
+  'open',
+  'halted',
+  'reassigned',
+  'settled',
+  'pending_reconcile',
+]);
 
 function isObj(v: unknown): v is Record<string, unknown> {
   return Boolean(v && typeof v === 'object' && !Array.isArray(v));
@@ -20,6 +63,14 @@ function reqStr(v: unknown, field: string): string {
     throw new Error(`Invalid receipt: "${field}" must be a non-empty string.`);
   }
   return v;
+}
+
+function reqEnum<T extends string>(v: unknown, allowed: Set<T>, field: string): T {
+  const s = reqStr(v, field);
+  if (!allowed.has(s as T)) {
+    throw new Error(`Invalid receipt: "${field}" has unrecognized value "${s}".`);
+  }
+  return s as T;
 }
 
 function optStr(v: unknown): string | undefined {
@@ -45,7 +96,7 @@ function projectTxReceipt(raw: unknown, label: string): TxReceipt {
   if (!isObj(raw)) throw new Error(`Invalid receipt: ${label} must be an object.`);
   return {
     runId: reqStr(raw.runId, `${label}.runId`),
-    step: reqStr(raw.step, `${label}.step`) as TxReceipt['step'],
+    step: reqEnum(raw.step, VALID_TX_STEPS, `${label}.step`),
     source: raw.source === 'x402_facilitator' ? 'x402_facilitator' : 'concordium_grpc',
     networkGenesis: reqStr(raw.networkGenesis, `${label}.networkGenesis`),
     rpcEndpoint: reqStr(raw.rpcEndpoint, `${label}.rpcEndpoint`),
@@ -55,8 +106,8 @@ function projectTxReceipt(raw: unknown, label: string): TxReceipt {
     ...(optStr(raw.expiryIso) ? { expiryIso: optStr(raw.expiryIso) } : {}),
     txHash: reqStr(raw.txHash, `${label}.txHash`),
     submittedAt: reqStr(raw.submittedAt, `${label}.submittedAt`),
-    chainStatus: reqStr(raw.chainStatus, `${label}.chainStatus`) as TxReceipt['chainStatus'],
-    executionOutcome: reqStr(raw.executionOutcome, `${label}.executionOutcome`) as TxReceipt['executionOutcome'],
+    chainStatus: reqEnum(raw.chainStatus, VALID_TX_CHAIN_STATUS, `${label}.chainStatus`),
+    executionOutcome: reqEnum(raw.executionOutcome, VALID_EXECUTION_OUTCOMES, `${label}.executionOutcome`),
     rejectReason: nullableStr(raw.rejectReason),
     blockHash: nullableStr(raw.blockHash),
     blockHeight: nullableNum(raw.blockHeight),
@@ -93,17 +144,56 @@ function projectJwtSummary(raw: unknown, label: string): RedactedJwtSummary {
   };
 }
 
+function projectChainVerifyResult(raw: unknown, label: string): VerifyConcordiumResult | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isObj(raw)) throw new Error(`Invalid receipt: ${label} must be an object.`);
+  const st = reqStr(raw.status, `${label}.status`);
+  if (st === 'confirmed') {
+    return {
+      status: 'confirmed',
+      network: reqStr(raw.network, `${label}.network`),
+      badge: reqStr(raw.badge, `${label}.badge`),
+      tokenId: reqStr(raw.tokenId, `${label}.tokenId`),
+      owner: reqStr(raw.owner, `${label}.owner`),
+      observedBlockHeight: nullableNum(raw.observedBlockHeight),
+    };
+  }
+  if (st === 'no_claim') {
+    return { status: 'no_claim' };
+  }
+  if (st === 'refused') {
+    return {
+      status: 'refused',
+      reason: reqStr(raw.reason, `${label}.reason`) as Extract<VerifyConcordiumResult, { status: 'refused' }>['reason'],
+      detail: typeof raw.detail === 'string' ? raw.detail : '',
+      observedBlockHeight: nullableNum(raw.observedBlockHeight),
+    };
+  }
+  if (st === 'not_confirmed') {
+    return {
+      status: 'not_confirmed',
+      reason: reqStr(raw.reason, `${label}.reason`) as Extract<VerifyConcordiumResult, { status: 'not_confirmed' }>['reason'],
+      detail: typeof raw.detail === 'string' ? raw.detail : '',
+      expectedNetwork: reqStr(raw.expectedNetwork, `${label}.expectedNetwork`),
+      observedGenesis: nullableStr(raw.observedGenesis),
+    };
+  }
+  throw new Error(`Invalid receipt: unrecognized ${label}.status "${st}".`);
+}
+
 function projectProbe(raw: unknown, label: string): AauthProbeObservation {
   if (!isObj(raw)) throw new Error(`Invalid receipt: ${label} must be an object.`);
+  const chainVerifyResult = projectChainVerifyResult(raw.chainVerifyResult, `${label}.chainVerifyResult`);
   return {
-    probe: reqStr(raw.probe, `${label}.probe`) as AauthProbeObservation['probe'],
-    phase: reqStr(raw.phase, `${label}.phase`) as AauthProbeObservation['phase'],
+    probe: reqEnum(raw.probe, VALID_PROBES, `${label}.probe`),
+    phase: reqEnum(raw.phase, VALID_PHASES, `${label}.phase`),
     target: reqStr(raw.target, `${label}.target`),
     requestAt: reqStr(raw.requestAt, `${label}.requestAt`),
     httpStatus: nullableNum(raw.httpStatus),
     upstreamReason: nullableStr(raw.upstreamReason),
-    verdict: reqStr(raw.verdict, `${label}.verdict`) as AauthProbeObservation['verdict'],
+    verdict: reqEnum(raw.verdict, VALID_VERDICTS, `${label}.verdict`),
     jwtSummary: projectJwtSummary(raw.jwtSummary, `${label}.jwtSummary`),
+    ...(chainVerifyResult ? { chainVerifyResult } : {}),
     observedBlockHash: nullableStr(raw.observedBlockHash),
     observedBlockHeight: nullableNum(raw.observedBlockHeight),
     cacheTtlKnownSeconds: nullableNum(raw.cacheTtlKnownSeconds),
@@ -120,7 +210,7 @@ function projectDecision(raw: unknown, label: string): SettlementDecisionReceipt
     canonicalBadgeId: reqStr(raw.canonicalBadgeId, `${label}.canonicalBadgeId`),
     enforcementPoint: 'sponsored_settlement_gate',
     killListCheckedAt: reqStr(raw.killListCheckedAt, `${label}.killListCheckedAt`),
-    decision: reqStr(raw.decision, `${label}.decision`) as SettlementDecisionReceipt['decision'],
+    decision: reqEnum(raw.decision, VALID_DECISIONS, `${label}.decision`),
     explanation: typeof raw.explanation === 'string' ? raw.explanation : '',
     ownerAtAcceptance: reqStr(raw.ownerAtAcceptance, `${label}.ownerAtAcceptance`),
     ownerBeforeSettlement: nullableStr(raw.ownerBeforeSettlement),
@@ -140,6 +230,19 @@ function projectDecision(raw: unknown, label: string): SettlementDecisionReceipt
 
 function projectInvoice(raw: unknown, label: string): InvoiceSnapshot {
   if (!isObj(raw)) throw new Error(`Invalid receipt: ${label} must be an object.`);
+  const statusRaw = raw.status;
+  const status =
+    statusRaw !== undefined
+      ? reqEnum(statusRaw, VALID_INVOICE_STATUSES, `${label}.status`)
+      : undefined;
+  const settlementAttempt =
+    typeof raw.settlementAttempt === 'number' && Number.isInteger(raw.settlementAttempt) && raw.settlementAttempt >= 0
+      ? raw.settlementAttempt
+      : undefined;
+  const reassignedFromInvoiceId = optStr(raw.reassignedFromInvoiceId);
+  const custodyEpochEventId =
+    raw.custodyEpochEventId === undefined ? undefined : nullableStr(raw.custodyEpochEventId);
+
   return {
     invoiceId: reqStr(raw.invoiceId, `${label}.invoiceId`),
     version: typeof raw.version === 'number' ? raw.version : 1,
@@ -151,8 +254,12 @@ function projectInvoice(raw: unknown, label: string): InvoiceSnapshot {
     ownerAtAcceptance: reqStr(raw.ownerAtAcceptance, `${label}.ownerAtAcceptance`),
     agentWalletAtAcceptance: reqStr(raw.agentWalletAtAcceptance, `${label}.agentWalletAtAcceptance`),
     custodyEpochTransferBlock: nullableNum(raw.custodyEpochTransferBlock),
+    ...(custodyEpochEventId !== undefined ? { custodyEpochEventId } : {}),
     acceptedAtBlockHeight: nullableNum(raw.acceptedAtBlockHeight),
     acceptedAt: reqStr(raw.acceptedAt, `${label}.acceptedAt`),
+    ...(status ? { status } : {}),
+    ...(settlementAttempt !== undefined ? { settlementAttempt } : {}),
+    ...(reassignedFromInvoiceId ? { reassignedFromInvoiceId } : {}),
   };
 }
 

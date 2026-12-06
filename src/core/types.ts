@@ -204,6 +204,7 @@ export interface InvoiceSnapshot {
   ownerAtAcceptance: string;
   agentWalletAtAcceptance: string;
   custodyEpochTransferBlock: number | null;
+  custodyEpochEventId?: string | null;
   acceptedAtBlockHeight: number | null;
   acceptedAt: string;
   status?: 'open' | 'halted' | 'reassigned' | 'settled' | 'pending_reconcile';

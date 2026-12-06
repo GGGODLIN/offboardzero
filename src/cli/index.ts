@@ -24,8 +24,11 @@ async function main(): Promise<void> {
   const stateDirArg = readFlagValue(args, '--state-dir');
 
   if (cmd === 'run-testnet-demo') {
+    if (runIdArg) {
+      throw new Error('run-testnet-demo always creates a fresh runId; use "reconcile --run <run_id>" or "diagnose --run <run_id>" for existing runs.');
+    }
     const outPath = receiptArg ? resolve(process.cwd(), receiptArg) : DEFAULT_RECEIPT_PATH;
-    const receipt = await runFullTestnetDemo(outPath, { runId: runIdArg });
+    const receipt = await runFullTestnetDemo(outPath);
     console.log(
       JSON.stringify(
         {

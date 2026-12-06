@@ -613,10 +613,28 @@ describe('SponsoredSettlementGate persistence, safety, and reconciliation invari
       expect(reassignedInvoice.reassignedFromInvoiceId).toBe('inv-halted-orig');
       expect(reassignedInvoice.payTo).toBe(OWNER_B);
 
-      // Corrupt existing state file throws instead of silently wiping terminal freezes
+      // Corrupt existing state file (missing map OR null entry) throws instead of silently wiping terminal freezes
       const corruptPath = join(dir, 'corrupt.json');
       writeFileSync(corruptPath, JSON.stringify({ schemaVersion: '1.0.0', lifecycle: {} }), 'utf8');
       expect(() => new FileGateStateStore(corruptPath).load()).toThrow(/missing reservedInvoices/i);
+
+      const nullEntryPath = join(dir, 'corrupt-null.json');
+      writeFileSync(
+        nullEntryPath,
+        JSON.stringify({ schemaVersion: '1.0.0', lifecycle: {}, reservedInvoices: { 'inv-x': null } }),
+        'utf8',
+      );
+      expect(() => new FileGateStateStore(nullEntryPath).load()).toThrow(/must be an object/i);
+
+      // Concurrent writer monotonic merge: gateA cannot clobber gateB's newly written REVOKED_PERMANENT
+      const mergeFile = join(dir, 'merge.json');
+      const gateA = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-merge', new FileGateStateStore(mergeFile));
+      const gateB = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-merge', new FileGateStateStore(mergeFile));
+      await gateB.setFreezeMode('1814', 'REVOKED_PERMANENT', 'Emergency kill by Process B');
+      // gateA reconciles an unrelated invoice — REVOKED_PERMANENT from Process B MUST remain on disk!
+      await gateA.setFreezeMode('9999', 'FROZEN_TRANSFERRING', 'Unrelated badge in Process A');
+      const verifyGate = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-merge', new FileGateStateStore(mergeFile));
+      expect(verifyGate.getLifecycleEntry(canonical)?.freezeMode).toBe('REVOKED_PERMANENT');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -663,8 +681,10 @@ describe('SponsoredSettlementGate persistence, safety, and reconciliation invari
 });
 
 describe('AAuth classification and diagnoseRun strict live checks', () => {
-  it('treats AAuth 503 and generic 403 forbidden as not_confirmed, preserves Retry-After, and inspects x402 memos', () => {
+  it('treats AAuth 503, body-read-error 200, and generic 403 forbidden as not_confirmed, preserves Retry-After, and inspects real @x402/concordium signedTransaction', () => {
     expect(classifyReenrollOutcome(503, 'http_503')).toBe('not_confirmed');
+    expect(classifyReenrollOutcome(200, 'response_body_read_error')).toBe('not_confirmed');
+    expect(classifyReenrollOutcome(200, 'issued')).toBe('accepted');
     expect(classifyReenrollOutcome(429, 'rate_limited')).toBe('rate_limited');
     expect(classifyReenrollOutcome(403, 'no_badge')).toBe('refused');
     expect(classifyReenrollOutcome(403, 'hint_mismatch')).toBe('refused');
@@ -673,7 +693,8 @@ describe('AAuth classification and diagnoseRun strict live checks', () => {
     expect(parseRetryAfterSeconds('12')).toBe(12);
     expect(parseRetryAfterSeconds('120')).toBe(120);
 
-    const inspected = inspectConcordiumX402Payload({
+    // Real @x402/concordium@2.32.0 shape uses payload.signedTransaction (never falls back to accepted)
+    const inspectedMemo = inspectConcordiumX402Payload({
       x402Version: 2,
       accepted: {
         scheme: 'exact',
@@ -685,17 +706,34 @@ describe('AAuth classification and diagnoseRun strict live checks', () => {
         extra: {},
       },
       payload: {
-        transaction: {
-          type: 'transferWithMemo',
-          header: { expiry: 1_796_550_000 },
-          payload: { amount: '500000', toAddress: OWNER_B, memo: 'pii' },
+        signedTransaction: {
+          version: 1,
+          header: { sender: OWNER_A, expiry: 1_796_550_000, sponsor: { address: SPONSOR } },
+          payload: { type: 'transferWithMemo', amount: '500000', toAddress: OWNER_B, memo: 'pii' },
         },
       },
     });
-    expect(inspected.hasMemo).toBe(true);
-    expect(inspected.amountMicroCcd).toBe('500000');
-    expect(inspected.payTo).toBe(OWNER_B);
-    expect(inspected.expiryIso).toContain('2026-12-06');
+    expect(inspectedMemo.hasMemo).toBe(true);
+    expect(inspectedMemo.amountMicroCcd).toBe('500000');
+    expect(inspectedMemo.payTo).toBe(OWNER_B);
+    expect(inspectedMemo.expiryIso).toContain('2026-12-06');
+
+    // Missing signedTransaction MUST throw instead of silently reading accepted
+    expect(() =>
+      inspectConcordiumX402Payload({
+        x402Version: 2,
+        accepted: {
+          scheme: 'exact',
+          network: TESTNET_PROFILE.caip2 as `${string}:${string}`,
+          amount: '500000',
+          asset: 'CCD',
+          payTo: OWNER_B,
+          maxTimeoutSeconds: 60,
+          extra: {},
+        },
+        payload: {},
+      }),
+    ).toThrow(/missing payload\.signedTransaction/i);
   });
 
   it('requires live tx finality, rejects missing entries / unknown CIS-8 / inactive transfer badge, and clears trusted block on genesis mismatch', () => {
@@ -985,13 +1023,44 @@ describe('AAuth classification and diagnoseRun strict live checks', () => {
     expect(wrongGenesis.firstStuckStep).toBe('network_genesis');
     expect(wrongGenesis.lastTrustedBlockHeight).toBeNull();
 
-    // Receipt loader recursively strips extra unexpected nested properties before passing to client props
+    // Receipt loader recursively strips extra unexpected nested properties, preserves chainVerifyResult, and rejects invalid enums
     const injected = {
       ...receipt,
-      offboardScenario: { ...receipt.offboardScenario, secretLeak: 'should-be-stripped' },
+      offboardScenario: {
+        ...receipt.offboardScenario,
+        secretLeak: 'should-be-stripped',
+        probes: {
+          ...receipt.offboardScenario.probes,
+          postRevokeDirectChainVerify: {
+            ...receipt.offboardScenario.probes.postRevokeDirectChainVerify,
+            chainVerifyResult: {
+              status: 'refused' as const,
+              reason: 'badge_not_active' as const,
+              detail: 'Revoked on-chain',
+              observedBlockHeight: 104,
+            },
+          },
+        },
+      },
       transferScenario: { ...receipt.transferScenario, extraField: 'should-be-stripped' },
     };
     const projected = parseAndProjectRunReceipt(injected);
     expect(JSON.stringify(projected)).not.toContain('should-be-stripped');
+    expect(projected.offboardScenario.probes.postRevokeDirectChainVerify.chainVerifyResult).toMatchObject({
+      status: 'refused',
+      reason: 'badge_not_active',
+    });
+    expect(() =>
+      parseAndProjectRunReceipt({
+        ...receipt,
+        offboardScenario: {
+          ...receipt.offboardScenario,
+          sponsorBlockReceipt: {
+            ...receipt.offboardScenario.sponsorBlockReceipt,
+            decision: 'INVALID_ENUM_VALUE',
+          },
+        },
+      }),
+    ).toThrow(/unrecognized value/i);
   });
 });

@@ -73,7 +73,7 @@ export function classifyReenrollOutcome(
   httpStatus: number | null,
   reason: string | null,
 ): 'accepted' | 'refused' | 'rate_limited' | 'not_confirmed' {
-  if (httpStatus === 200) return 'accepted';
+  if (httpStatus === 200 && reason === 'issued') return 'accepted';
   if (httpStatus === 429) return 'rate_limited';
   if (httpStatus === 403 && reason !== null && KNOWN_ISSUER_REFUSAL_REASONS.has(reason)) {
     return 'refused';
@@ -124,18 +124,30 @@ export async function enrollAauthAgent(opts: {
   const retryAfterSeconds = parseRetryAfterSeconds(res.headers.get('retry-after'));
 
   let body: EnrollResponseBody = {};
+  let bodyReadFailed = false;
   try {
     body = (await res.json()) as EnrollResponseBody;
   } catch {
+    bodyReadFailed = true;
     body = {};
   }
 
-  if (res.status === 200 && typeof body.agent_token === 'string') {
+  if (res.status === 200 && !bodyReadFailed && typeof body.agent_token === 'string') {
     return {
       httpStatus: 200,
       jwt: body.agent_token,
       summary: redactJwtMetadata(body.agent_token),
       upstreamReason: 'issued',
+      retryAfterSeconds,
+    };
+  }
+
+  if (res.status === 200) {
+    return {
+      httpStatus: 200,
+      jwt: null,
+      summary: null,
+      upstreamReason: bodyReadFailed ? 'response_body_read_error' : 'missing_agent_token',
       retryAfterSeconds,
     };
   }
@@ -330,10 +342,14 @@ export async function runPostCacheReenrollProbe(opts: {
   });
   let requestAt = new Date().toISOString();
 
-  // Retry cleanly on warm cache (HTTP 200) or rate-limit (HTTP 429) while strictly respecting Retry-After budget.
+  // Retry cleanly on warm cache (HTTP 200 issued) or rate-limit (HTTP 429) while strictly respecting Retry-After budget.
   const MAX_RETRY_WAIT_SEC = 60;
-  for (let attempt = 2; attempt <= 3 && (lastResult.httpStatus === 200 || lastResult.httpStatus === 429); attempt += 1) {
-    if (lastResult.httpStatus === 429 && lastResult.retryAfterSeconds !== null && lastResult.retryAfterSeconds > MAX_RETRY_WAIT_SEC) {
+  for (
+    let attempt = 2;
+    attempt <= 3 && ((lastResult.httpStatus === 200 && lastResult.upstreamReason === 'issued') || lastResult.httpStatus === 429);
+    attempt += 1
+  ) {
+    if (lastResult.retryAfterSeconds !== null && lastResult.retryAfterSeconds > MAX_RETRY_WAIT_SEC) {
       console.log(
         `[AAuth Probe 3] Upstream Retry-After=${lastResult.retryAfterSeconds}s exceeds ${MAX_RETRY_WAIT_SEC}s retry budget; stopping without early retry.`,
       );

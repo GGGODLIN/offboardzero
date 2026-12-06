@@ -129,36 +129,65 @@ export async function assertNodeGenesis(
   return { genesisHash: observed.genesisHash, finalizedBlockHeight: observed.finalizedBlockHeight };
 }
 
+export interface UpdatedContractEventInfo {
+  contractIndex: number;
+  contractSubindex: number;
+  receiveName: string;
+  eventsHex: string[];
+}
+
 export interface FinalizedTxCheck {
+  chainStatus: 'finalized' | 'committed' | 'received' | 'absent' | 'unknown';
   finalized: boolean;
   outcome: 'success' | 'failed' | 'unknown';
   blockHash: string | null;
   blockHeight: number | null;
   rejectReason: string | null;
   rawEventsHex: string[];
+  updatedContracts: UpdatedContractEventInfo[];
 }
 
-function extractContractEventsHex(summary: unknown): string[] {
-  if (!summary || typeof summary !== 'object') return [];
+function extractContractUpdates(summary: unknown): {
+  rawEventsHex: string[];
+  updatedContracts: UpdatedContractEventInfo[];
+} {
+  if (!summary || typeof summary !== 'object') return { rawEventsHex: [], updatedContracts: [] };
   const rec = summary as Record<string, unknown>;
   const events = Array.isArray(rec.events) ? rec.events : [];
-  const hexes: string[] = [];
+  const rawEventsHex: string[] = [];
+  const updatedContracts: UpdatedContractEventInfo[] = [];
+
   for (const ev of events) {
     if (!ev || typeof ev !== 'object') continue;
-    const innerEvents = (ev as { events?: unknown[] }).events;
-    if (!Array.isArray(innerEvents)) continue;
+    const evRec = ev as Record<string, unknown>;
+    const innerEvents = Array.isArray(evRec.events) ? evRec.events : [];
+    const localHexes: string[] = [];
     for (const item of innerEvents) {
+      let hex = '';
       if (typeof item === 'string') {
-        hexes.push(item);
+        hex = item;
       } else if (item && typeof item === 'object' && 'buffer' in item) {
-        const buf = (item as { buffer: Uint8Array }).buffer;
-        hexes.push(Buffer.from(buf).toString('hex'));
+        hex = Buffer.from((item as { buffer: Uint8Array }).buffer).toString('hex');
       } else if (item instanceof Uint8Array) {
-        hexes.push(Buffer.from(item).toString('hex'));
+        hex = Buffer.from(item).toString('hex');
+      }
+      if (hex) {
+        localHexes.push(hex);
+        rawEventsHex.push(hex);
       }
     }
+    const addr = evRec.address && typeof evRec.address === 'object' ? (evRec.address as Record<string, unknown>) : null;
+    const receiveName = typeof evRec.receiveName === 'string' ? evRec.receiveName : '';
+    if (addr && addr.index !== undefined && receiveName) {
+      updatedContracts.push({
+        contractIndex: Number(addr.index),
+        contractSubindex: Number(addr.subindex ?? 0),
+        receiveName,
+        eventsHex: localHexes,
+      });
+    }
   }
-  return hexes;
+  return { rawEventsHex, updatedContracts };
 }
 
 export async function readTxFinality(
@@ -167,20 +196,43 @@ export async function readTxFinality(
   timeoutMs = 15_000,
 ): Promise<FinalizedTxCheck> {
   const deadlineMs = Date.now() + timeoutMs;
-  const status = await withGrpcRetry(
-    () => client.getBlockItemStatus(TransactionHash.fromHexString(txHashHex)),
-    3,
-    timeoutMs,
-    deadlineMs,
-  );
+  let status;
+  try {
+    status = await withGrpcRetry(
+      () => client.getBlockItemStatus(TransactionHash.fromHexString(txHashHex)),
+      3,
+      timeoutMs,
+      deadlineMs,
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/NOT_FOUND/i.test(msg)) {
+      return {
+        chainStatus: 'absent',
+        finalized: false,
+        outcome: 'unknown',
+        blockHash: null,
+        blockHeight: null,
+        rejectReason: 'tx_not_found',
+        rawEventsHex: [],
+        updatedContracts: [],
+      };
+    }
+    throw err;
+  }
+
   if (status.status !== 'finalized') {
+    const mappedStatus =
+      status.status === 'committed' ? 'committed' : status.status === 'received' ? 'received' : 'unknown';
     return {
+      chainStatus: mappedStatus,
       finalized: false,
       outcome: 'unknown',
       blockHash: null,
       blockHeight: null,
       rejectReason: null,
       rawEventsHex: [],
+      updatedContracts: [],
     };
   }
 
@@ -205,12 +257,14 @@ export async function readTxFinality(
   // Never treat a missing/null finalized summary as confirmed success.
   if (summary === null || summary === undefined) {
     return {
+      chainStatus: 'finalized',
       finalized: true,
       outcome: 'unknown',
       blockHash,
       blockHeight,
       rejectReason: 'missing_finalized_summary',
       rawEventsHex: [],
+      updatedContracts: [],
     };
   }
 
@@ -221,14 +275,17 @@ export async function readTxFinality(
         (_, v) => (typeof v === 'bigint' ? v.toString() : v),
       )
     : null;
+  const { rawEventsHex, updatedContracts } = extractContractUpdates(summary);
 
   return {
+    chainStatus: 'finalized',
     finalized: true,
     outcome: failed ? 'failed' : 'success',
     blockHash,
     blockHeight,
     rejectReason,
-    rawEventsHex: extractContractEventsHex(summary),
+    rawEventsHex,
+    updatedContracts,
   };
 }
 
@@ -253,12 +310,14 @@ export async function waitForTxFinalized(
     } catch (err) {
       if (Date.now() >= deadline) {
         return {
+          chainStatus: 'unknown',
           finalized: false,
           outcome: 'unknown',
           blockHash: null,
           blockHeight: null,
           rejectReason: err instanceof Error ? err.message : String(err),
           rawEventsHex: [],
+          updatedContracts: [],
         };
       }
     }
@@ -268,12 +327,14 @@ export async function waitForTxFinalized(
     }
   }
   return {
+    chainStatus: 'unknown',
     finalized: false,
     outcome: 'unknown',
     blockHash: null,
     blockHeight: null,
     rejectReason: `Finalization wait timed out after ${timeoutMs}ms`,
     rawEventsHex: [],
+    updatedContracts: [],
   };
 }
 

@@ -6,43 +6,48 @@ function asRec(v: unknown): Record<string, unknown> {
 }
 
 /**
- * Inspects the actual signed `@x402/concordium` V1 transaction payload BEFORE passing it
- * into `SponsoredSettlementGate`, extracting real asset, amount, recipient, expiry, and
- * memo presence directly from the transaction object that will be co-signed by the sponsor.
+ * Strictly inspects the actual `@x402/concordium@2.32.0` `payload.signedTransaction`
+ * V1 transaction BEFORE entering `SponsoredSettlementGate`.
+ * Never falls back to `fullPayload.accepted` for amount, recipient, memo, or expiry,
+ * guaranteeing that the sponsor gate validates the exact transaction to be co-signed.
  */
 export function inspectConcordiumX402Payload(fullPayload: PaymentPayload): DecodedSponsoredPayloadCheck {
   const outer = asRec(fullPayload.payload);
-  const tx = asRec(outer.transaction ?? outer);
+  const signedTx = outer.signedTransaction;
+  if (!signedTx || typeof signedTx !== 'object' || Array.isArray(signedTx)) {
+    throw new Error('Malformed @x402/concordium payload: missing payload.signedTransaction object.');
+  }
+
+  const tx = signedTx as Record<string, unknown>;
+  if (tx.version !== 1) {
+    throw new Error(`Unsupported Concordium transaction version: ${String(tx.version)} (expected V1 sponsored tx).`);
+  }
+
   const header = asRec(tx.header);
   const body = asRec(tx.payload);
 
-  const txType = String(tx.type ?? body.type ?? '').toLowerCase();
-  const hasMemo =
-    txType.includes('memo') ||
-    body.memo !== undefined ||
-    outer.memo !== undefined;
+  if (typeof header.expiry !== 'number' || !Number.isFinite(header.expiry)) {
+    throw new Error('Malformed @x402/concordium signedTransaction: missing numeric header.expiry.');
+  }
+  const expiryIso = new Date(header.expiry > 1e12 ? header.expiry : header.expiry * 1000).toISOString();
 
-  const amountRaw = body.amount ?? fullPayload.accepted?.amount ?? '';
-  const payToRaw = body.toAddress ?? body.to ?? body.recipient ?? fullPayload.accepted?.payTo ?? '';
-  const assetRaw = fullPayload.accepted?.asset ?? 'CCD';
+  const bodyType = typeof body.type === 'string' ? body.type : '';
+  const hasMemo = bodyType === 'transferWithMemo' || body.memo !== undefined;
 
-  let expiryIso: string | undefined;
-  const expiryRaw = header.expiry;
-  if (typeof expiryRaw === 'number' && Number.isFinite(expiryRaw)) {
-    expiryIso = new Date(expiryRaw > 1e12 ? expiryRaw : expiryRaw * 1000).toISOString();
-  } else if (typeof expiryRaw === 'string' && expiryRaw.length > 0) {
-    const num = Number(expiryRaw);
-    if (Number.isFinite(num)) {
-      expiryIso = new Date(num > 1e12 ? num : num * 1000).toISOString();
-    } else if (!Number.isNaN(Date.parse(expiryRaw))) {
-      expiryIso = new Date(expiryRaw).toISOString();
-    }
+  if (bodyType !== 'transfer' && bodyType !== 'transferWithMemo') {
+    throw new Error(`Unsupported Concordium demo settlement payload type: "${bodyType}" (expected simple CCD transfer).`);
+  }
+
+  const amountStr = typeof body.amount === 'string' || typeof body.amount === 'number' ? String(body.amount) : '';
+  const payToStr = typeof body.toAddress === 'string' ? body.toAddress : '';
+  if (!/^\d+$/.test(amountStr) || payToStr.length === 0) {
+    throw new Error('Malformed @x402/concordium signedTransaction payload: missing numeric amount or toAddress.');
   }
 
   return {
-    asset: String(assetRaw),
-    amountMicroCcd: String(amountRaw),
-    payTo: String(payToRaw),
+    asset: 'CCD',
+    amountMicroCcd: amountStr,
+    payTo: payToStr,
     hasMemo,
     expiryIso,
   };

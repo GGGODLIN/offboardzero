@@ -94,12 +94,14 @@ async function runLiveVerificationInternal(receipt: RunReceipt): Promise<LiveVer
     Promise.all(
       txEntries.map(async (tx) => {
         const res = await readTxFinality(grpc, tx.txHash).catch(() => ({
+          chainStatus: 'unknown' as const,
           finalized: false,
           outcome: 'unknown' as const,
           blockHash: null,
           blockHeight: null,
           rejectReason: 'rpc_query_failed',
           rawEventsHex: [],
+          updatedContracts: [],
         }));
         return { tx, res };
       }),
@@ -118,12 +120,41 @@ async function runLiveVerificationInternal(receipt: RunReceipt): Promise<LiveVer
   const cis8RevokeEntry = txFinalities.find(
     ({ tx }) => tx.txHash === receipt.offboardScenario.transactions.cis8Revoke.txHash,
   );
-  const targetPubKeyHex = receipt.offboardScenario.externalKey.publicKeyHex.toLowerCase();
+  // Build canonical CIS-8 key payload suffix: [u32LE nsLen][ns][u32LE keyTypeLen][keyType][u32LE pubKeyLen][pubKeyBytes]
+  const nsBuf = Buffer.from(receipt.offboardScenario.externalKey.namespace, 'utf8');
+  const ktBuf = Buffer.from(receipt.offboardScenario.externalKey.keyType, 'utf8');
+  const pkBuf = Buffer.from(receipt.offboardScenario.externalKey.publicKeyHex, 'hex');
+  const lenU32 = (n: number) => {
+    const b = Buffer.alloc(4);
+    b.writeUInt32LE(n);
+    return b;
+  };
+  const expectedKeySuffixHex = Buffer.concat([
+    lenU32(nsBuf.length),
+    nsBuf,
+    lenU32(ktBuf.length),
+    ktBuf,
+    lenU32(pkBuf.length),
+    pkBuf,
+  ])
+    .toString('hex')
+    .toLowerCase();
+
+  // Distinguish CIS-8.revoke (event tag 0xe8 on <cis8>) from CIS-8.registerExternalKey (0xe7).
   const cis8RevokeMatchesKey = Boolean(
     cis8RevokeEntry &&
       cis8RevokeEntry.res.finalized &&
       cis8RevokeEntry.res.outcome === 'success' &&
-      cis8RevokeEntry.res.rawEventsHex.some((hex) => hex.toLowerCase().includes(targetPubKeyHex)),
+      cis8RevokeEntry.res.updatedContracts.some(
+        (u) =>
+          u.contractIndex === profile.cis8.index &&
+          u.contractSubindex === profile.cis8.subindex &&
+          u.receiveName === 'CIS-8.revoke' &&
+          u.eventsHex.some((hex) => {
+            const lower = hex.toLowerCase();
+            return lower.startsWith('e8') && lower.endsWith(expectedKeySuffixHex);
+          }),
+      ),
   );
 
   // Strictly separate transport failure (`unknown`), missing without matching revoke proof (`missing`), and confirmed `Revoked`.

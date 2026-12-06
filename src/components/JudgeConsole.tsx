@@ -73,6 +73,7 @@ function isLiveVerificationBundle(v: unknown): v is LiveVerificationBundle {
       typeof t.txHash === 'string' &&
       typeof t.finalized === 'boolean' &&
       typeof t.outcome === 'string' &&
+      (t.blockHeight === null || (typeof t.blockHeight === 'number' && Number.isFinite(t.blockHeight))) &&
       typeof t.explorerUrl === 'string'
     );
   });
@@ -193,8 +194,11 @@ export function JudgeConsole({ receipt }: Props) {
           <h1 className="mt-3 text-3xl font-bold tracking-tight text-white sm:text-4xl">OffboardZero</h1>
           <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-slate-300 sm:text-base">
             Full-layer offboarding &amp; ownership-handover circuit breaker for Concordium Trusted Agents —
-            eliminating the <strong className="text-rose-300">61-minute ghost-session &amp; stale-sponsor gap</strong> across{' '}
-            <span className="mono text-cyan-300">CIS-8</span>,{' '}
+            eliminating the{' '}
+            <strong className="text-rose-300">
+              up to 61-minute theoretical ghost-session window ({ghostWindowLabel} observed in this run)
+            </strong>{' '}
+            across <span className="mono text-cyan-300">CIS-8</span>,{' '}
             <span className="mono text-cyan-300">CIS-8004</span>,{' '}
             <span className="mono text-cyan-300">AAuth</span>, and{' '}
             <span className="mono text-cyan-300">@x402/concordium</span> V1 sponsored settlements.
@@ -353,7 +357,7 @@ export function JudgeConsole({ receipt }: Props) {
               <div className="flex justify-between gap-2">
                 <span className="text-slate-400">Post-Revoke whoami.aauth.dev:</span>
                 <span className="font-semibold text-rose-300">
-                  HTTP {off.probes.postRevokeSameJwtWhoami.httpStatus} (accepted)
+                  HTTP {off.probes.postRevokeSameJwtWhoami.httpStatus ?? 'N/A'} ({off.probes.postRevokeSameJwtWhoami.verdict})
                 </span>
               </div>
               <div className="flex justify-between gap-2">
@@ -412,7 +416,8 @@ export function JudgeConsole({ receipt }: Props) {
                 <div>
                   <div className="font-semibold text-slate-100">3. x402 Sponsored Settlement Gate</div>
                   <div className="mono text-[11px] text-slate-400">
-                    Frozen before broadcast ({formatUtc(off.sponsorBlockReceipt.killListCheckedAt)}) · sponsorSignAttempted=
+                    Frozen at {formatUtc(off.sponsorBlockReceipt.killListCheckedAt)} (before CIS-8 revoke broadcast{' '}
+                    {formatUtc(off.transactions.cis8Revoke.submittedAt)}) · sponsorSignAttempted=
                     {String(off.sponsorBlockReceipt.sponsorSignAttempted)}
                   </div>
                 </div>
