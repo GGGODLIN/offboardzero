@@ -22,8 +22,12 @@ export interface VerifyConcordiumOptions {
 
 /**
  * Pure, deterministic on-chain verification matching Concordium/concordium-aauth-provider
- * (`packages/verify-concordium`). Never throws; never conflates `not_confirmed` (node
- * mismatch / RPC outage) with `refused` (cryptographically confirmed revocation).
+ * (`packages/verify-concordium`).
+ *
+ * IMPORTANT SECURITY BOUNDARY: Callers MUST verify RFC 9421 HTTP Message Signatures and
+ * AAuth JWT signature/exp/iss/aud FIRST using `@aauth/agent` before invoking this function.
+ * This verifier checks the live on-chain CIS-8 + CIS-8004 state for an already-authenticated token.
+ * Never conflates `not_confirmed` (node mismatch / RPC outage) with `refused` (confirmed revocation).
  */
 export async function verifyConcordiumAgentToken(
   tokenOrSummary: string,
@@ -43,10 +47,20 @@ export async function verifyConcordiumAgentToken(
     };
   }
 
-  const claim = summary.concordiumClaim;
-  if (!claim) {
+  if (!summary.concordiumClaimPresent) {
     return { status: 'no_claim' };
   }
+
+  if (summary.concordiumClaimMalformedReason || !summary.concordiumClaim) {
+    return {
+      status: 'refused',
+      reason: 'malformed_claim',
+      detail: summary.concordiumClaimMalformedReason ?? 'Malformed concordium claim.',
+      observedBlockHeight: null,
+    };
+  }
+
+  const claim = summary.concordiumClaim;
 
   if (claim.network !== profile.caip2) {
     return {
@@ -67,7 +81,7 @@ export async function verifyConcordiumAgentToken(
     };
   }
 
-  let parsedBadge: { index: number; subindex: number; tokenId: string };
+  let parsedBadge: { index: bigint; subindex: bigint; tokenId: string };
   try {
     parsedBadge = parseCis2ShortBadgeAddress(claim.badge.slice(prefix.length));
   } catch (err) {
@@ -79,11 +93,11 @@ export async function verifyConcordiumAgentToken(
     };
   }
 
-  if (parsedBadge.index !== profile.cis8004.index || parsedBadge.subindex !== profile.cis8004.subindex) {
+  if (parsedBadge.index !== BigInt(profile.cis8004.index) || parsedBadge.subindex !== BigInt(profile.cis8004.subindex)) {
     return {
       status: 'refused',
       reason: 'contract_mismatch',
-      detail: `Badge contract <${parsedBadge.index},${parsedBadge.subindex}> != configured <${profile.cis8004.index},${profile.cis8004.subindex}>`,
+      detail: `Badge contract <${parsedBadge.index.toString()},${parsedBadge.subindex.toString()}> != configured <${profile.cis8004.index},${profile.cis8004.subindex}>`,
       observedBlockHeight: null,
     };
   }

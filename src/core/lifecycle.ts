@@ -148,9 +148,13 @@ export function planTransferNextStep(
     };
   }
 
+  const epochBlock =
+    op.transferTx?.blockHeight ??
+    (onChainBadge.custodyEpoch.state === 'transferred' ? onChainBadge.custodyEpoch.lastTransferBlockHeight : null);
+
   return {
     action: 'COMPLETE_TRANSFER_READY',
-    custodyEpochTransferBlock: op.transferTx?.blockHeight ?? onChainBadge.lastTransferBlockHeight ?? null,
+    custodyEpochTransferBlock: epochBlock,
     reason: `Ownership transfer finalized and Owner B (${op.toOwner}) agentWallet verified on-chain.`,
   };
 }

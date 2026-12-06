@@ -1,3 +1,5 @@
+import { appendFileSync, mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
 import {
   AccountAddress,
   AccountTransactionType,
@@ -18,14 +20,67 @@ import {
   buildExplorerUrls,
   type ChainStateLookup,
   type ConcordiumChainReader,
+  type ContractRef,
   type NetworkProfile,
   type TxReceipt,
   type TxStepName,
 } from '../core';
 import { AgentRegistryMcpClient, type BuiltContractCall } from './mcp-client';
 
-export function createGrpcClient(profile: NetworkProfile): ConcordiumGRPCNodeClient {
-  return new ConcordiumGRPCNodeClient(profile.grpcHost, profile.grpcPort, credentials.createSsl());
+/**
+ * Shared per-network gRPC client pool so Next.js API routes never allocate an unclosed
+ * channel per HTTP request.
+ */
+const sharedGrpcClients = new Map<string, ConcordiumGRPCNodeClient>();
+
+export function getSharedGrpcClient(profile: NetworkProfile): ConcordiumGRPCNodeClient {
+  const key = `${profile.grpcHost}:${profile.grpcPort}`;
+  let existing = sharedGrpcClients.get(key);
+  if (!existing) {
+    existing = new ConcordiumGRPCNodeClient(profile.grpcHost, profile.grpcPort, credentials.createSsl());
+    sharedGrpcClients.set(key, existing);
+  }
+  return existing;
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  if (timeoutMs <= 0) {
+    return Promise.reject(new Error(`${label} exceeded deadline`));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err: unknown) => {
+        clearTimeout(timer);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      },
+    );
+  });
+}
+
+export async function withGrpcRetry<T>(fn: () => Promise<T>, maxAttempts = 5, perAttemptTimeoutMs = 15_000): Promise<T> {
+  let lastErr: Error | null = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await withTimeout(fn(), perAttemptTimeoutMs, 'Concordium gRPC call');
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+      const transient = /UNAVAILABLE|502|503|504|DEADLINE_EXCEEDED|ECONNRESET|ETIMEDOUT|Bad Gateway|timed out/i.test(
+        lastErr.message,
+      );
+      if (!transient || attempt === maxAttempts) {
+        throw lastErr;
+      }
+      await new Promise((r) => setTimeout(r, 1000 * attempt));
+    }
+  }
+  throw lastErr ?? new Error('gRPC call failed');
 }
 
 export async function getObservedNetworkStatus(
@@ -42,8 +97,8 @@ export async function getObservedNetworkStatus(
 }
 
 /**
- * Startup genesis assertion mandated by Seat 4 & Seat 5: refuses to proceed if the gRPC
- * endpoint serves a different network than configured (prevents Testnet/Mainnet mixups).
+ * Startup genesis assertion: refuses to proceed if the gRPC endpoint serves a different
+ * network than configured (prevents Testnet/Mainnet mixups).
  */
 export async function assertNodeGenesis(
   client: ConcordiumGRPCNodeClient,
@@ -56,25 +111,6 @@ export async function assertNodeGenesis(
     );
   }
   return { genesisHash: observed.genesisHash, finalizedBlockHeight: observed.finalizedBlockHeight };
-}
-
-export async function withGrpcRetry<T>(fn: () => Promise<T>, maxAttempts = 5): Promise<T> {
-  let lastErr: Error | null = null;
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    try {
-      return await fn();
-    } catch (err) {
-      lastErr = err instanceof Error ? err : new Error(String(err));
-      const transient = /UNAVAILABLE|502|503|504|DEADLINE_EXCEEDED|ECONNRESET|ETIMEDOUT|Bad Gateway/i.test(
-        lastErr.message,
-      );
-      if (!transient || attempt === maxAttempts) {
-        throw lastErr;
-      }
-      await new Promise((r) => setTimeout(r, 1200 * attempt));
-    }
-  }
-  throw lastErr ?? new Error('gRPC call failed');
 }
 
 export interface FinalizedTxCheck {
@@ -112,8 +148,13 @@ function extractContractEventsHex(summary: unknown): string[] {
 export async function readTxFinality(
   client: ConcordiumGRPCNodeClient,
   txHashHex: string,
+  timeoutMs = 15_000,
 ): Promise<FinalizedTxCheck> {
-  const status = await withGrpcRetry(() => client.getBlockItemStatus(TransactionHash.fromHexString(txHashHex)));
+  const status = await withGrpcRetry(
+    () => client.getBlockItemStatus(TransactionHash.fromHexString(txHashHex)),
+    3,
+    timeoutMs,
+  );
   if (status.status !== 'finalized') {
     return {
       finalized: false,
@@ -128,14 +169,26 @@ export async function readTxFinality(
   const blockHash = status.outcome.blockHash.toString();
   let blockHeight: number | null = null;
   try {
-    const blockInfo = await withGrpcRetry(() => client.getBlockInfo(status.outcome.blockHash));
+    const blockInfo = await withGrpcRetry(() => client.getBlockInfo(status.outcome.blockHash), 2, 10_000);
     blockHeight = Number(blockInfo.blockHeight);
   } catch {
     blockHeight = null;
   }
 
   const summary = status.outcome.summary;
-  const failed = summary !== null && summary.type === 'accountTransaction' && summary.transactionType === 'failed';
+  // Never treat a missing/null finalized summary as confirmed success.
+  if (summary === null || summary === undefined) {
+    return {
+      finalized: true,
+      outcome: 'unknown',
+      blockHash,
+      blockHeight,
+      rejectReason: 'missing_finalized_summary',
+      rawEventsHex: [],
+    };
+  }
+
+  const failed = summary.type === 'accountTransaction' && summary.transactionType === 'failed';
   const rejectReason = failed
     ? JSON.stringify(
         (summary as { rejectReason?: unknown }).rejectReason ?? 'transaction_failed',
@@ -154,8 +207,8 @@ export async function readTxFinality(
 }
 
 /**
- * Retry-wrapped transaction finalization polling (guards against Testnet gRPC HTTP 502 blips
- * that previously threw inside `waitForTransactionFinalization`).
+ * Deadline-enforced transaction finalization polling (bounds every single gRPC call by
+ * the remaining overall timeout so a stalled call cannot hang past `timeoutMs`).
  */
 export async function waitForTxFinalized(
   client: ConcordiumGRPCNodeClient,
@@ -164,11 +217,29 @@ export async function waitForTxFinalized(
 ): Promise<FinalizedTxCheck> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const check = await readTxFinality(client, txHashHex);
-    if (check.finalized) {
-      return check;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    try {
+      const check = await readTxFinality(client, txHashHex, Math.min(remaining, 15_000));
+      if (check.finalized) {
+        return check;
+      }
+    } catch (err) {
+      if (Date.now() >= deadline) {
+        return {
+          finalized: false,
+          outcome: 'unknown',
+          blockHash: null,
+          blockHeight: null,
+          rejectReason: err instanceof Error ? err.message : String(err),
+          rawEventsHex: [],
+        };
+      }
     }
-    await new Promise((r) => setTimeout(r, 2000));
+    const sleepMs = Math.min(2000, Math.max(0, deadline - Date.now()));
+    if (sleepMs > 0) {
+      await new Promise((r) => setTimeout(r, sleepMs));
+    }
   }
   return {
     finalized: false,
@@ -190,6 +261,15 @@ export function parseRegisteredTokenIdFromEvents(rawEventsHex: string[]): string
   return null;
 }
 
+export function appendOperationLog(logPath: string | undefined, record: Record<string, unknown>): void {
+  if (!logPath) return;
+  mkdirSync(dirname(logPath), { recursive: true });
+  appendFileSync(logPath, `${JSON.stringify({ at: new Date().toISOString(), ...record })}\n`, {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+}
+
 export async function executeContractUpdate(opts: {
   client: ConcordiumGRPCNodeClient;
   profile: NetworkProfile;
@@ -197,10 +277,40 @@ export async function executeContractUpdate(opts: {
   step: TxStepName;
   senderAddress: string;
   senderPrivateKeyHex: string;
+  expectedContract: ContractRef;
+  expectedReceiveName: string;
   call: BuiltContractCall;
+  operationLogPath?: string;
   verifyReadback: (finalized: FinalizedTxCheck) => Promise<string>;
 }): Promise<{ receipt: TxReceipt; finalized: FinalizedTxCheck }> {
-  const { client, profile, runId, step, senderAddress, senderPrivateKeyHex, call, verifyReadback } = opts;
+  const {
+    client,
+    profile,
+    runId,
+    step,
+    senderAddress,
+    senderPrivateKeyHex,
+    expectedContract,
+    expectedReceiveName,
+    call,
+    operationLogPath,
+    verifyReadback,
+  } = opts;
+
+  // Enforce local contract + entrypoint allow-list BEFORE signing so Hosted MCP cannot redirect a signature.
+  if (
+    call.contractIndex !== expectedContract.index ||
+    call.contractSubindex !== expectedContract.subindex ||
+    call.receiveName !== expectedReceiveName
+  ) {
+    throw new Error(
+      `[${step}] Refusing to sign unexpected MCP call <${call.contractIndex},${call.contractSubindex}>.${call.receiveName} (expected <${expectedContract.index},${expectedContract.subindex}>.${expectedReceiveName}).`,
+    );
+  }
+  if (!/^[0-9a-f]*$/i.test(call.parameterHex) || call.parameterHex.length % 2 !== 0) {
+    throw new Error(`[${step}] Invalid parameter hex length/format from builder.`);
+  }
+
   const sender = AccountAddress.fromBase58(senderAddress);
   const nextNonce = await withGrpcRetry(() => client.getNextAccountNonce(sender));
   const expiryDate = new Date(Date.now() + 600_000);
@@ -212,8 +322,8 @@ export async function executeContractUpdate(opts: {
   };
   const payload: UpdateContractInput = {
     amount: CcdAmount.zero(),
-    address: ContractAddress.create(BigInt(call.contractIndex), BigInt(call.contractSubindex)),
-    receiveName: ReceiveName.fromString(call.receiveName),
+    address: ContractAddress.create(BigInt(expectedContract.index), BigInt(expectedContract.subindex)),
+    receiveName: ReceiveName.fromString(expectedReceiveName),
     message: Parameter.fromHexString(call.parameterHex),
     maxContractExecutionEnergy: Energy.create(35_000n),
   };
@@ -222,11 +332,43 @@ export async function executeContractUpdate(opts: {
   const signer = buildBasicAccountSigner(senderPrivateKeyHex);
   const signature = await signTransaction(txObj, signer);
   const submittedAt = new Date().toISOString();
+
+  // Persist pre-broadcast checkpoint (sender, nonce, expiry, target contract) BEFORE network send.
+  appendOperationLog(operationLogPath, {
+    phase: 'pre_broadcast',
+    runId,
+    step,
+    sender: senderAddress,
+    sequenceNumber: nextNonce.nonce.toString(),
+    expiryIso: expiryDate.toISOString(),
+    contract: `<${expectedContract.index},${expectedContract.subindex}>`,
+    receiveName: expectedReceiveName,
+  });
+
   const txHashObj = await withGrpcRetry(() => client.sendAccountTransaction(txObj, signature));
   const txHash = txHashObj.toString();
 
+  appendOperationLog(operationLogPath, {
+    phase: 'broadcast_sent',
+    runId,
+    step,
+    txHash,
+    sequenceNumber: nextNonce.nonce.toString(),
+  });
+
   const finalized = await waitForTxFinalized(client, txHash, 90_000);
   const urls = buildExplorerUrls(profile, txHash);
+
+  appendOperationLog(operationLogPath, {
+    phase: 'finality_observed',
+    runId,
+    step,
+    txHash,
+    finalized: finalized.finalized,
+    outcome: finalized.outcome,
+    blockHeight: finalized.blockHeight,
+    rejectReason: finalized.rejectReason,
+  });
 
   if (!finalized.finalized) {
     throw new Error(`[${step}] Tx ${txHash} did not finalize within timeout.`);

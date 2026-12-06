@@ -5,20 +5,34 @@ export interface LiveDiagnosticSnapshot {
   latestFinalizedBlockHeight: number | null;
   offboardBadgeStatus: 'Active' | 'Revoked' | 'missing' | 'unknown';
   offboardCis8Status: 'Active' | 'Revoked' | 'missing' | 'unknown';
+  transferBadgeStatus: 'Active' | 'Revoked' | 'missing' | 'unknown';
   transferBadgeOwner: string | null;
   transferBadgeWallet: string | null;
-  txFinalityByHash: Record<string, { finalized: boolean; outcome: 'success' | 'failed' | 'unknown'; blockHeight: number | null }>;
+  txFinalityByHash: Record<
+    string,
+    { finalized: boolean; outcome: 'success' | 'failed' | 'unknown'; blockHeight: number | null }
+  >;
 }
 
+const REVOCATION_DIRECT_REASONS = new Set([
+  'badge_not_active',
+  'key_binding_revoked',
+  'key_not_bound',
+  'owner_mismatch',
+  'key_owner_mismatch',
+  'badge_key_mismatch',
+]);
+
 /**
- * Pure 3-minute diagnostic evaluator matching Seat 5's on-call troubleshooting criteria:
- * detects node genesis mismatch, unfinalized/failed txs, incomplete revocation layers,
- * AAuth cache window behavior, and transfer invoice split integrity.
+ * Pure 3-minute diagnostic evaluator:
+ * - Never falls back to static receipt status when live tx finality is missing.
+ * - Clears lastTrustedBlockHeight on genesis mismatch.
+ * - Requires explicit live verification of CIS-8, CIS-8004, transfer Active status,
+ *   JWT fingerprint consistency, post-revoke whoami=200 contrast, and 403 issuer refusal.
  */
 export function diagnoseRun(receipt: RunReceipt, live: LiveDiagnosticSnapshot): DiagnosticReport {
   const checks: DiagnosticCheckItem[] = [];
   let firstStuckStep: string | null = null;
-  let lastTrustedBlockHeight: number | null = live.latestFinalizedBlockHeight;
 
   const markStuck = (step: string) => {
     if (!firstStuckStep) firstStuckStep = step;
@@ -27,6 +41,8 @@ export function diagnoseRun(receipt: RunReceipt, live: LiveDiagnosticSnapshot): 
   // 1. Network genesis check
   const genesisMatched =
     live.observedGenesis !== null && live.observedGenesis.toLowerCase() === receipt.genesisHash.toLowerCase();
+  let lastTrustedBlockHeight: number | null = genesisMatched ? live.latestFinalizedBlockHeight : null;
+
   checks.push({
     id: 'network_genesis',
     label: 'Concordium Node Genesis Guard',
@@ -34,11 +50,11 @@ export function diagnoseRun(receipt: RunReceipt, live: LiveDiagnosticSnapshot): 
     detail: genesisMatched
       ? `Connected node matches ${receipt.network} genesis (${receipt.genesisHash.slice(0, 12)}...).`
       : `Node genesis mismatch: expected ${receipt.genesisHash.slice(0, 12)}, observed ${live.observedGenesis?.slice(0, 12) ?? 'unavailable'}.`,
-    blockHeight: live.latestFinalizedBlockHeight,
+    blockHeight: genesisMatched ? live.latestFinalizedBlockHeight : null,
   });
   if (!genesisMatched) markStuck('network_genesis');
 
-  // 2. Verify all 8 core transactions finalized with success
+  // 2. Verify all 8 core transactions LIVE on-chain (missing live entry = fail, never static fallback).
   const allTxs: Array<{ label: string; tx: TxReceipt }> = [
     { label: 'Offboard: CIS-8 Register', tx: receipt.offboardScenario.transactions.cis8Register },
     { label: 'Offboard: CIS-8004 Register', tx: receipt.offboardScenario.transactions.cis8004Register },
@@ -52,8 +68,8 @@ export function diagnoseRun(receipt: RunReceipt, live: LiveDiagnosticSnapshot): 
 
   for (const { label, tx } of allTxs) {
     const liveTx = live.txFinalityByHash[tx.txHash];
-    const ok = liveTx ? liveTx.finalized && liveTx.outcome === 'success' : tx.chainStatus === 'finalized' && tx.executionOutcome === 'success';
-    const bh = liveTx?.blockHeight ?? tx.blockHeight;
+    const ok = Boolean(genesisMatched && liveTx && liveTx.finalized && liveTx.outcome === 'success');
+    const bh = liveTx?.blockHeight ?? null;
     if (ok && bh !== null && (lastTrustedBlockHeight === null || bh > lastTrustedBlockHeight)) {
       lastTrustedBlockHeight = bh;
     }
@@ -61,41 +77,62 @@ export function diagnoseRun(receipt: RunReceipt, live: LiveDiagnosticSnapshot): 
       id: `tx_${tx.step}_${tx.txHash.slice(0, 8)}`,
       label,
       status: ok ? 'pass' : 'fail',
-      detail: ok
-        ? `Finalized success at block #${bh ?? 'n/a'} (${tx.txHash.slice(0, 12)}...).`
-        : `Tx ${tx.txHash.slice(0, 12)}... is ${liveTx?.outcome ?? tx.executionOutcome} (finalized=${String(liveTx?.finalized ?? false)}).`,
+      detail: !liveTx
+        ? `Live finality missing for tx ${tx.txHash.slice(0, 12)}... (cannot trust static receipt).`
+        : ok
+          ? `Finalized success at block #${bh ?? 'n/a'} (${tx.txHash.slice(0, 12)}...).`
+          : `Tx ${tx.txHash.slice(0, 12)}... live status outcome=${liveTx.outcome}, finalized=${String(liveTx.finalized)}.`,
       txHash: tx.txHash,
       blockHeight: bh,
     });
     if (!ok) markStuck(label);
   }
 
-  // 3. Offboard on-chain double-layer state check
-  const offboardRevoked = live.offboardCis8Status === 'Revoked' && live.offboardBadgeStatus === 'Revoked';
+  // 3. Offboard on-chain double-layer state check (unknown/missing fails closed)
+  const offboardRevoked = genesisMatched && live.offboardCis8Status === 'Revoked' && live.offboardBadgeStatus === 'Revoked';
   checks.push({
     id: 'offboard_dual_layer',
     label: 'Offboard Dual-Layer On-Chain State (CIS-8 + CIS-8004)',
     status: offboardRevoked ? 'pass' : 'fail',
-    detail: `Live CIS-8=${live.offboardCis8Status}, Live CIS-8004=${live.offboardBadgeStatus} (both must be Revoked).`,
+    detail: `Live CIS-8=${live.offboardCis8Status}, Live CIS-8004=${live.offboardBadgeStatus} (both must be confirmed Revoked).`,
   });
   if (!offboardRevoked) markStuck('offboard_dual_layer');
 
-  // 4. AAuth 3-probe causal proof integrity
+  // 4. AAuth 3-probe causal proof integrity (verifies same JWT fingerprint, whoami 200, direct revocation reason, and 403 re-enroll)
   const p = receipt.offboardScenario.probes;
-  const directRefused = p.postRevokeDirectChainVerify.verdict === 'refused';
-  const reenrollRefused = p.postCacheReenroll.verdict === 'refused';
+  const fpPre = p.preRevokeWhoami.jwtSummary.tokenFingerprintSha256Prefix;
+  const fpPostWhoami = p.postRevokeSameJwtWhoami.jwtSummary.tokenFingerprintSha256Prefix;
+  const fpPostDirect = p.postRevokeDirectChainVerify.jwtSummary.tokenFingerprintSha256Prefix;
+  const sameJwtFingerprint = fpPre.length >= 12 && fpPre === fpPostWhoami && fpPre === fpPostDirect;
+  const whoamiPostAccepted = p.postRevokeSameJwtWhoami.httpStatus === 200 && p.postRevokeSameJwtWhoami.verdict === 'accepted';
+  const directRefusedForRevocation =
+    p.postRevokeDirectChainVerify.verdict === 'refused' &&
+    p.postRevokeDirectChainVerify.upstreamReason !== null &&
+    REVOCATION_DIRECT_REASONS.has(p.postRevokeDirectChainVerify.upstreamReason);
+  const reenrollRefused403 =
+    p.postCacheReenroll.httpStatus === 403 && p.postCacheReenroll.verdict === 'refused';
+
+  const aauthStatus: 'pass' | 'warn' | 'fail' =
+    sameJwtFingerprint && whoamiPostAccepted && directRefusedForRevocation && reenrollRefused403
+      ? 'pass'
+      : sameJwtFingerprint && directRefusedForRevocation
+        ? 'warn'
+        : 'fail';
+
   checks.push({
     id: 'aauth_three_probe_proof',
     label: 'AAuth 3-Probe Revocation Evidence',
-    status: directRefused && reenrollRefused ? 'pass' : directRefused ? 'warn' : 'fail',
-    detail: `Same pre-revoke JWT -> whoami HTTP ${p.postRevokeSameJwtWhoami.httpStatus ?? 'n/a'} (exp ${p.postRevokeSameJwtWhoami.jwtSummary.expIso}); Direct on-chain -> ${p.postRevokeDirectChainVerify.verdict} (${p.postRevokeDirectChainVerify.upstreamReason ?? 'n/a'}); Post-cache re-enroll -> HTTP ${p.postCacheReenroll.httpStatus ?? 'n/a'} (${p.postCacheReenroll.upstreamReason ?? 'n/a'}).`,
+    status: aauthStatus,
+    detail: `JWT fp matched=${String(sameJwtFingerprint)}; Post-revoke whoami HTTP ${p.postRevokeSameJwtWhoami.httpStatus ?? 'n/a'} (exp ${p.postRevokeSameJwtWhoami.jwtSummary.expIso}); Direct on-chain=${p.postRevokeDirectChainVerify.verdict} (${p.postRevokeDirectChainVerify.upstreamReason ?? 'n/a'}); Post-cache re-enroll HTTP ${p.postCacheReenroll.httpStatus ?? 'n/a'} (${p.postCacheReenroll.upstreamReason ?? 'n/a'}).`,
   });
-  if (!directRefused) markStuck('aauth_three_probe_proof');
+  if (aauthStatus === 'fail') markStuck('aauth_three_probe_proof');
 
-  // 5. Ownership Transfer & Invoice Split integrity
+  // 5. Ownership Transfer & Invoice Split integrity (must confirm badge stays Active!)
   const invA = receipt.transferScenario.invoices.preTransferInvoiceA.decision;
   const invB = receipt.transferScenario.invoices.postTransferInvoiceB.decision;
   const transferOk =
+    genesisMatched &&
+    live.transferBadgeStatus === 'Active' &&
     live.transferBadgeOwner === receipt.transferScenario.ownerB &&
     live.transferBadgeWallet === receipt.transferScenario.ownerB &&
     invA.decision === 'HALTED_OWNER_CHANGED' &&
@@ -104,7 +141,7 @@ export function diagnoseRun(receipt: RunReceipt, live: LiveDiagnosticSnapshot): 
     id: 'transfer_invoice_split',
     label: 'Ownership Transfer & Pre/Post Invoice Split',
     status: transferOk ? 'pass' : 'fail',
-    detail: `Live owner=${live.transferBadgeOwner?.slice(0, 10) ?? 'n/a'}, wallet=${live.transferBadgeWallet?.slice(0, 10) ?? 'n/a'}; Pre-transfer Invoice A=${invA.decision}; Post-transfer Invoice B=${invB.decision}.`,
+    detail: `Live badge=${live.transferBadgeStatus}, owner=${live.transferBadgeOwner?.slice(0, 10) ?? 'n/a'}, wallet=${live.transferBadgeWallet?.slice(0, 10) ?? 'n/a'}; Pre-transfer Invoice A=${invA.decision}; Post-transfer Invoice B=${invB.decision}.`,
   });
   if (!transferOk) markStuck('transfer_invoice_split');
 
@@ -122,7 +159,7 @@ export function diagnoseRun(receipt: RunReceipt, live: LiveDiagnosticSnapshot): 
     nextAction: hasFail
       ? `Inspect "${firstStuckStep}" on CCDExplorer and verify connected node genesis before retrying.`
       : hasWarn
-        ? 'Direct on-chain revocation is confirmed; re-run post-cache AAuth re-enroll probe after 65s if issuer cache was warm.'
+        ? 'Direct on-chain revocation is confirmed; verify post-revoke whoami contrast and post-cache 403 re-enroll after 65s.'
         : 'All on-chain revocations, transfer states, AAuth probes, and x402 sponsored settlement receipts verified.',
     checks,
   };

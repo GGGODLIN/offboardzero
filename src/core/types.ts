@@ -26,6 +26,15 @@ export interface ExternalKeySpec {
   publicKeyHex: string;
 }
 
+/**
+ * Explicit tri-state custody history so a failed `agent_history` lookup (`unknown`)
+ * is never conflated with a verified zero-transfer history (`no_transfers`).
+ */
+export type CustodyEpochState =
+  | { state: 'no_transfers' }
+  | { state: 'transferred'; lastTransferBlockHeight: number }
+  | { state: 'unknown'; reason: string };
+
 export interface OnChainAgentRecord {
   tokenId: string;
   tokenAddress: string;
@@ -36,7 +45,7 @@ export interface OnChainAgentRecord {
   registeredAt: string | null;
   revokedAt: string | null;
   revocationReason: string | null;
-  lastTransferBlockHeight: number | null;
+  custodyEpoch: CustodyEpochState;
 }
 
 export interface OnChainCis8Binding {
@@ -89,6 +98,9 @@ export interface RedactedJwtSummary {
   iatIso: string;
   expIso: string;
   tokenFingerprintSha256Prefix: string;
+  /** Distinguish completely absent `concordium` claim from present-but-malformed claim. */
+  concordiumClaimPresent?: boolean;
+  concordiumClaimMalformedReason?: string | null;
   concordiumClaim: {
     network: string;
     owner: string;
@@ -172,6 +184,15 @@ export interface BadgeLifecycleEntry {
   updatedAt: string;
 }
 
+export interface ReservedInvoiceEntry {
+  invoiceId: string;
+  canonicalBadgeId: string;
+  status: 'in_flight' | 'settled' | 'pending_reconcile';
+  txHash: string | null;
+  expiryIso: string | null;
+  updatedAt: string;
+}
+
 export interface InvoiceSnapshot {
   invoiceId: string;
   version: number;
@@ -185,6 +206,8 @@ export interface InvoiceSnapshot {
   custodyEpochTransferBlock: number | null;
   acceptedAtBlockHeight: number | null;
   acceptedAt: string;
+  status?: 'open' | 'halted' | 'reassigned' | 'settled' | 'pending_reconcile';
+  settlementAttempt?: number;
   reassignedFromInvoiceId?: string;
 }
 
@@ -197,6 +220,7 @@ export type SettlementDecisionCode =
   | 'HALTED_WALLET_MISMATCH'
   | 'HALTED_BADGE_INACTIVE'
   | 'BLOCKED_MEMO_FORBIDDEN'
+  | 'BLOCKED_PAYLOAD_MISMATCH'
   | 'BLOCKED_CHAIN_UNCONFIRMED'
   | 'PENDING_RECONCILE';
 

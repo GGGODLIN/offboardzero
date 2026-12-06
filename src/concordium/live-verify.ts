@@ -6,7 +6,7 @@ import {
   type RunReceipt,
 } from '../core';
 import { AgentRegistryMcpClient } from './mcp-client';
-import { createGrpcClient, getObservedNetworkStatus, readTxFinality } from './network';
+import { getObservedNetworkStatus, getSharedGrpcClient, readTxFinality } from './network';
 
 export interface LiveVerificationBundle {
   verifiedAt: string;
@@ -37,13 +37,30 @@ export interface LiveVerificationBundle {
   diagnostic: DiagnosticReport;
 }
 
+const inFlightVerifications = new Map<string, Promise<LiveVerificationBundle>>();
+
 /**
  * 100% read-only live Concordium Testnet verifier used by both `npm run cli:diagnose`
  * and the Next.js Judge Console (`/api/live-verify` & `/api/diagnose`). Requires ZERO private keys.
+ *
+ * - Coalesces concurrent requests for the same `runId` (single-flight).
+ * - Never masks CIS-8 lookup errors as `Revoked` (transport/MCP errors map to `unknown`).
+ * - Reuses a shared gRPC channel per network to avoid channel leaks.
  */
 export async function verifyRunLiveOnConcordium(receipt: RunReceipt): Promise<LiveVerificationBundle> {
+  const inflight = inFlightVerifications.get(receipt.runId);
+  if (inflight) return inflight;
+
+  const task = runLiveVerificationInternal(receipt).finally(() => {
+    inFlightVerifications.delete(receipt.runId);
+  });
+  inFlightVerifications.set(receipt.runId, task);
+  return task;
+}
+
+async function runLiveVerificationInternal(receipt: RunReceipt): Promise<LiveVerificationBundle> {
   const profile = getNetworkProfile(receipt.network);
-  const grpc = createGrpcClient(profile);
+  const grpc = getSharedGrpcClient(profile);
   const mcp = new AgentRegistryMcpClient(profile);
 
   const txEntries = [
@@ -57,15 +74,23 @@ export async function verifyRunLiveOnConcordium(receipt: RunReceipt): Promise<Li
     receipt.transferScenario.transactions.x402SponsoredPaymentB,
   ];
 
-  const [netResult, offboardAgent, offboardCis8, transferAgent, txFinalities] = await Promise.all([
-    getObservedNetworkStatus(grpc).catch(() => ({
-      caip2: 'unknown',
-      genesisHash: '',
-      finalizedBlockHeight: null,
-    })),
-    mcp.getAgent(receipt.offboardScenario.tokenId).catch(() => null),
-    mcp.getCis8Binding(receipt.offboardScenario.externalKey).catch(() => null),
-    mcp.getAgent(receipt.transferScenario.tokenId).catch(() => null),
+  const [netSettled, offboardAgentSettled, offboardCis8Settled, transferAgentSettled, txFinalities] = await Promise.all([
+    getObservedNetworkStatus(grpc).then(
+      (v) => ({ ok: true as const, value: v }),
+      () => ({ ok: false as const }),
+    ),
+    mcp.getAgent(receipt.offboardScenario.tokenId).then(
+      (v) => ({ ok: true as const, value: v }),
+      () => ({ ok: false as const }),
+    ),
+    mcp.getCis8Binding(receipt.offboardScenario.externalKey).then(
+      (v) => ({ ok: true as const, value: v }),
+      () => ({ ok: false as const }),
+    ),
+    mcp.getAgent(receipt.transferScenario.tokenId).then(
+      (v) => ({ ok: true as const, value: v }),
+      () => ({ ok: false as const }),
+    ),
     Promise.all(
       txEntries.map(async (tx) => {
         const res = await readTxFinality(grpc, tx.txHash).catch(() => ({
@@ -73,7 +98,7 @@ export async function verifyRunLiveOnConcordium(receipt: RunReceipt): Promise<Li
           outcome: 'unknown' as const,
           blockHash: null,
           blockHeight: null,
-          rejectReason: null,
+          rejectReason: 'rpc_query_failed',
           rawEventsHex: [],
         }));
         return { tx, res };
@@ -90,19 +115,42 @@ export async function verifyRunLiveOnConcordium(receipt: RunReceipt): Promise<Li
     };
   }
 
-  // Note: CIS-8 owner_of_key returns null/not-found once revoked on Concordium testnet
-  const liveCis8Status: LiveDiagnosticSnapshot['offboardCis8Status'] =
-    offboardCis8 === null ? 'Revoked' : offboardCis8.status;
-  const liveOffboardBadgeStatus: LiveDiagnosticSnapshot['offboardBadgeStatus'] =
-    offboardAgent === null ? 'missing' : offboardAgent.status;
+  const cis8RevokeLive = txFinalityByHash[receipt.offboardScenario.transactions.cis8Revoke.txHash];
+  const cis8RevokeFinalizedOnChain = Boolean(cis8RevokeLive?.finalized && cis8RevokeLive.outcome === 'success');
+
+  // Strictly separate transport failure (`unknown`), missing without revoke proof (`missing`), and confirmed `Revoked`.
+  let liveCis8Status: LiveDiagnosticSnapshot['offboardCis8Status'];
+  if (!offboardCis8Settled.ok) {
+    liveCis8Status = 'unknown';
+  } else if (offboardCis8Settled.value === null) {
+    liveCis8Status = cis8RevokeFinalizedOnChain ? 'Revoked' : 'missing';
+  } else {
+    liveCis8Status = offboardCis8Settled.value.status;
+  }
+
+  const liveOffboardBadgeStatus: LiveDiagnosticSnapshot['offboardBadgeStatus'] = !offboardAgentSettled.ok
+    ? 'unknown'
+    : offboardAgentSettled.value === null
+      ? 'missing'
+      : offboardAgentSettled.value.status;
+
+  const liveTransferBadgeStatus: LiveDiagnosticSnapshot['transferBadgeStatus'] = !transferAgentSettled.ok
+    ? 'unknown'
+    : transferAgentSettled.value === null
+      ? 'missing'
+      : transferAgentSettled.value.status;
+
+  const observedGenesis = netSettled.ok ? netSettled.value.genesisHash : null;
+  const latestFinalizedBlockHeight = netSettled.ok ? netSettled.value.finalizedBlockHeight : null;
 
   const liveSnap: LiveDiagnosticSnapshot = {
-    observedGenesis: netResult.genesisHash || null,
-    latestFinalizedBlockHeight: netResult.finalizedBlockHeight,
+    observedGenesis,
+    latestFinalizedBlockHeight,
     offboardBadgeStatus: liveOffboardBadgeStatus,
     offboardCis8Status: liveCis8Status,
-    transferBadgeOwner: transferAgent?.ownerAccount ?? null,
-    transferBadgeWallet: transferAgent?.agentWallet ?? null,
+    transferBadgeStatus: liveTransferBadgeStatus,
+    transferBadgeOwner: transferAgentSettled.ok ? (transferAgentSettled.value?.ownerAccount ?? null) : null,
+    transferBadgeWallet: transferAgentSettled.ok ? (transferAgentSettled.value?.agentWallet ?? null) : null,
     txFinalityByHash,
   };
 
@@ -111,20 +159,20 @@ export async function verifyRunLiveOnConcordium(receipt: RunReceipt): Promise<Li
   return {
     verifiedAt: new Date().toISOString(),
     network: receipt.network,
-    genesisHash: netResult.genesisHash,
+    genesisHash: observedGenesis ?? '',
     genesisMatched: diagnostic.genesisMatched,
-    latestFinalizedBlockHeight: netResult.finalizedBlockHeight,
+    latestFinalizedBlockHeight: diagnostic.genesisMatched ? latestFinalizedBlockHeight : null,
     offboardBadge: {
       tokenId: receipt.offboardScenario.tokenId,
       liveCis8Status,
       liveCis8004Status: liveOffboardBadgeStatus,
-      liveOwner: offboardAgent?.ownerAccount ?? null,
+      liveOwner: offboardAgentSettled.ok ? (offboardAgentSettled.value?.ownerAccount ?? null) : null,
     },
     transferBadge: {
       tokenId: receipt.transferScenario.tokenId,
-      liveStatus: transferAgent === null ? 'missing' : transferAgent.status,
-      liveOwner: transferAgent?.ownerAccount ?? null,
-      liveAgentWallet: transferAgent?.agentWallet ?? null,
+      liveStatus: liveTransferBadgeStatus,
+      liveOwner: transferAgentSettled.ok ? (transferAgentSettled.value?.ownerAccount ?? null) : null,
+      liveAgentWallet: transferAgentSettled.ok ? (transferAgentSettled.value?.agentWallet ?? null) : null,
     },
     transactions: txFinalities.map(({ tx, res }) => ({
       step: tx.step,

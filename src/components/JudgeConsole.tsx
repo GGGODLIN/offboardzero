@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -33,6 +33,28 @@ function formatUtc(iso: string | null | undefined): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   return d.toISOString().replace('T', ' ').replace('.000Z', ' UTC').replace('Z', ' UTC');
+}
+
+function formatExposureWindow(revokedIso: string, expIso: string): string {
+  const start = Date.parse(revokedIso);
+  const end = Date.parse(expIso);
+  if (Number.isNaN(start) || Number.isNaN(end) || end <= start) return 'n/a';
+  const mins = Math.round((end - start) / 60_000);
+  return `${mins} min post-revoke ghost window`;
+}
+
+function isLiveVerificationBundle(v: unknown): v is LiveVerificationBundle {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+  const rec = v as Record<string, unknown>;
+  const diag = rec.diagnostic as Record<string, unknown> | undefined;
+  return (
+    typeof rec.verifiedAt === 'string' &&
+    typeof rec.genesisMatched === 'boolean' &&
+    Array.isArray(rec.transactions) &&
+    Boolean(rec.offboardBadge && typeof rec.offboardBadge === 'object') &&
+    Boolean(rec.transferBadge && typeof rec.transferBadge === 'object') &&
+    Boolean(diag && typeof diag.overallStatus === 'string')
+  );
 }
 
 function TxLinkRow({ label, tx, badge }: { label: string; tx: TxReceipt; badge?: string }) {
@@ -81,28 +103,54 @@ function TxLinkRow({ label, tx, badge }: { label: string; tx: TxReceipt; badge?:
 
 export function JudgeConsole({ receipt }: Props) {
   const [live, setLive] = useState<LiveVerificationBundle | null>(null);
+  const [liveStale, setLiveStale] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [verifyError, setVerifyError] = useState<string | null>(null);
+  const inFlightRef = useRef(false);
+  const requestSeqRef = useRef(0);
 
   const off = receipt.offboardScenario;
   const xfer = receipt.transferScenario;
+  const ghostWindowLabel = formatExposureWindow(off.revokedFinalizedAt, off.jwtExpIso);
 
   async function handleLiveVerify() {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
+    const reqId = ++requestSeqRef.current;
     setVerifying(true);
     setVerifyError(null);
     try {
       const res = await fetch('/api/live-verify', { cache: 'no-store' });
-      const data = (await res.json()) as LiveVerificationBundle | { error?: string; message?: string };
-      if (!res.ok || 'error' in data) {
-        throw new Error(('message' in data && data.message) || `HTTP ${res.status}`);
+      const data: unknown = await res.json();
+      if (reqId !== requestSeqRef.current) return;
+      if (!res.ok || !isLiveVerificationBundle(data)) {
+        const msg =
+          data && typeof data === 'object' && 'message' in data && typeof (data as { message?: unknown }).message === 'string'
+            ? (data as { message: string }).message
+            : `HTTP ${res.status}`;
+        throw new Error(msg);
       }
-      setLive(data as LiveVerificationBundle);
+      setLive(data);
+      setLiveStale(false);
     } catch (err) {
+      if (reqId !== requestSeqRef.current) return;
+      if (live !== null) setLiveStale(true);
       setVerifyError(err instanceof Error ? err.message : 'Unable to reach Concordium Testnet');
     } finally {
-      setVerifying(false);
+      if (reqId === requestSeqRef.current) {
+        inFlightRef.current = false;
+        setVerifying(false);
+      }
     }
   }
+
+  const liveStatus = live?.diagnostic.overallStatus;
+  const livePanelTone =
+    liveStale || liveStatus === 'ATTENTION_REQUIRED'
+      ? 'border-amber-500/40 bg-amber-950/20'
+      : liveStatus === 'STUCK_OR_MISMATCH'
+        ? 'border-rose-500/40 bg-rose-950/20'
+        : 'border-emerald-500/35 bg-emerald-950/20';
 
   return (
     <div className="mx-auto max-w-6xl px-4 py-8 sm:px-6 lg:px-8">
@@ -121,9 +169,7 @@ export function JudgeConsole({ receipt }: Props) {
               CIS-8 {receipt.contracts.cis8} · CIS-8004 {receipt.contracts.cis8004}
             </span>
           </div>
-          <h1 className="mt-3 text-3xl font-bold tracking-tight text-white sm:text-4xl">
-            OffboardZero
-          </h1>
+          <h1 className="mt-3 text-3xl font-bold tracking-tight text-white sm:text-4xl">OffboardZero</h1>
           <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-slate-300 sm:text-base">
             Full-layer offboarding &amp; ownership-handover circuit breaker for Concordium Trusted Agents —
             eliminating the <strong className="text-rose-300">61-minute ghost-session &amp; stale-sponsor gap</strong> across{' '}
@@ -151,26 +197,33 @@ export function JudgeConsole({ receipt }: Props) {
         </div>
       </header>
 
-      {/* Live Verification Banner */}
+      {/* Live Verification Error Banner */}
       {verifyError ? (
-        <div className="mt-5 rounded-xl border border-rose-500/40 bg-rose-950/30 p-4 text-sm text-rose-200">
-          Live Testnet verification failed: {verifyError}
+        <div
+          data-testid="live-verify-error"
+          className="mt-5 rounded-xl border border-rose-500/40 bg-rose-950/30 p-4 text-sm text-rose-200"
+        >
+          Live Testnet re-verification failed: {verifyError}
+          {liveStale ? ' (The panel below is a previous historical check, not a fresh result.)' : ''}
         </div>
       ) : null}
 
+      {/* Live Verification Panel */}
       {live ? (
-        <section
-          data-testid="live-verify-panel"
-          className="mt-6 rounded-2xl border border-emerald-500/35 bg-emerald-950/20 p-5 shadow-xl"
-        >
+        <section data-testid="live-verify-panel" className={`mt-6 rounded-2xl border p-5 shadow-xl ${livePanelTone}`}>
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex items-center gap-2.5">
-              <ShieldCheck className="h-5 w-5 text-emerald-400" />
+              {liveStatus === 'HEALTHY_VERIFIED' && !liveStale ? (
+                <ShieldCheck className="h-5 w-5 text-emerald-400" />
+              ) : (
+                <AlertTriangle className="h-5 w-5 text-amber-400" />
+              )}
               <div>
-                <h2 className="text-sm font-semibold text-emerald-200">
+                <h2 className="text-sm font-semibold text-slate-100">
                   Live Concordium Testnet Verification: {live.diagnostic.overallStatus}
+                  {liveStale ? ' (STALE — latest re-check failed)' : ''}
                 </h2>
-                <p className="mono text-xs text-emerald-300/80">
+                <p className="mono text-xs text-slate-300/85">
                   Verified at {formatUtc(live.verifiedAt)} · Finalized Block #{live.latestFinalizedBlockHeight ?? 'n/a'} ·
                   Genesis Matched: {String(live.genesisMatched)}
                 </p>
@@ -188,27 +241,34 @@ export function JudgeConsole({ receipt }: Props) {
             </div>
           </div>
           <div className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
-            {live.transactions.map((t) => (
-              <a
-                key={t.txHash}
-                href={t.explorerUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="flex items-center justify-between rounded-lg border border-emerald-500/20 bg-slate-950/70 px-3 py-2 text-xs transition hover:border-emerald-400/50"
-              >
-                <div className="min-w-0">
-                  <div className="truncate font-semibold text-slate-200">
-                    {t.step === 'X402_SPONSORED_SETTLEMENT' ? 'X402_SPONSORED_TX' : t.step}
+            {live.transactions.map((t) => {
+              const txOk = t.finalized && t.outcome === 'success';
+              return (
+                <a
+                  key={t.txHash}
+                  href={t.explorerUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="flex items-center justify-between rounded-lg border border-slate-700/60 bg-slate-950/75 px-3 py-2 text-xs transition hover:border-emerald-400/50"
+                >
+                  <div className="min-w-0">
+                    <div className="truncate font-semibold text-slate-200">
+                      {t.step === 'X402_SPONSORED_SETTLEMENT' ? 'X402_SPONSORED_TX' : t.step}
+                    </div>
+                    <div className="mono text-[11px] text-slate-400">
+                      #{t.blockHeight ?? 'n/a'} · {shortHash(t.txHash, 8, 4)}
+                    </div>
                   </div>
-                  <div className="mono text-[11px] text-slate-400">
-                    #{t.blockHeight ?? 'n/a'} · {shortHash(t.txHash, 8, 4)}
-                  </div>
-                </div>
-                <span className="mono ml-2 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
-                  {t.finalized && t.outcome === 'success' ? 'FINALIZED' : t.outcome.toUpperCase()}
-                </span>
-              </a>
-            ))}
+                  <span
+                    className={`mono ml-2 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                      txOk ? 'bg-emerald-500/15 text-emerald-300' : 'bg-rose-500/15 text-rose-300'
+                    }`}
+                  >
+                    {txOk ? 'FINALIZED' : t.outcome.toUpperCase()}
+                  </span>
+                </a>
+              );
+            })}
           </div>
         </section>
       ) : null}
@@ -217,12 +277,12 @@ export function JudgeConsole({ receipt }: Props) {
       {/* 15-SECOND HERO CAUSAL CONTRAST (Above the fold)                   */}
       {/* ================================================================= */}
       <section className="mt-8">
-        <div className="mb-3 flex items-center justify-between">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-xs font-semibold tracking-widest text-slate-400 uppercase">
             15-Second Causal Proof · Same Pre-Revoke AAuth JWT After On-Chain Revocation (Badge #{off.tokenId})
           </h2>
-          <span className="mono text-xs text-slate-500">
-            JWT Fingerprint: {off.probes.postRevokeSameJwtWhoami.jwtSummary.tokenFingerprintSha256Prefix}
+          <span className="mono text-xs text-amber-300">
+            JWT Fingerprint: {off.probes.postRevokeSameJwtWhoami.jwtSummary.tokenFingerprintSha256Prefix} · {ghostWindowLabel}
           </span>
         </div>
 
@@ -270,7 +330,9 @@ export function JudgeConsole({ receipt }: Props) {
               </div>
               <div className="flex justify-between gap-2">
                 <span className="text-slate-400">Pre-Revoke JWT Expiry (exp):</span>
-                <span className="text-amber-300">{formatUtc(off.jwtExpIso)}</span>
+                <span className="text-amber-300">
+                  {formatUtc(off.jwtExpIso)} ({ghostWindowLabel})
+                </span>
               </div>
             </div>
           </div>
@@ -322,8 +384,8 @@ export function JudgeConsole({ receipt }: Props) {
                 <div>
                   <div className="font-semibold text-slate-100">3. x402 Sponsored Settlement Gate</div>
                   <div className="mono text-[11px] text-slate-400">
-                    sponsorSignAttempted={String(off.sponsorBlockReceipt.sponsorSignAttempted)} · submitAttempted=
-                    {String(off.sponsorBlockReceipt.submitAttempted)}
+                    Frozen before broadcast ({formatUtc(off.sponsorBlockReceipt.killListCheckedAt)}) · sponsorSignAttempted=
+                    {String(off.sponsorBlockReceipt.sponsorSignAttempted)}
                   </div>
                 </div>
                 <span className="mono rounded-md bg-emerald-500/15 px-2 py-1 font-semibold text-emerald-300">
@@ -348,8 +410,8 @@ export function JudgeConsole({ receipt }: Props) {
               </h2>
             </div>
             <p className="mt-1 text-sm text-slate-400">
-              Strict crash-resumable ordering: Local Kill-List Freeze → Drain In-Flight → CIS-8 Key Binding Revoke
-              Finalized → CIS-8004 Badge Revoke Finalized → 3-Probe AAuth Verification.
+              Strict crash-resumable ordering: Local Kill-List Freeze (persisted before broadcast) → Drain In-Flight →
+              CIS-8 Key Binding Revoke Finalized → CIS-8004 Badge Revoke Finalized → 3-Probe AAuth Verification.
             </p>
           </div>
           <div className="mono rounded-lg border border-slate-800 bg-slate-950 px-3 py-1.5 text-xs text-slate-300">
@@ -357,14 +419,16 @@ export function JudgeConsole({ receipt }: Props) {
           </div>
         </div>
 
-        {/* Three Distinct Timestamps (Seat 2 / Seat 5 requirement) */}
+        {/* Three Distinct Timestamps */}
         <div className="mt-5 grid gap-3 sm:grid-cols-3">
           <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
             <div className="flex items-center gap-1.5 text-xs font-medium text-slate-400">
               <Clock className="h-3.5 w-3.5 text-emerald-400" /> T1 · On-Chain Revoke Finalized
             </div>
             <div className="mono mt-1.5 text-xs font-semibold text-slate-100">{formatUtc(off.revokedFinalizedAt)}</div>
-            <p className="mt-1 text-[11px] text-slate-500">CIS-8 + CIS-8004 finalized; direct verify &amp; sponsor gate block at T1+0s.</p>
+            <p className="mt-1 text-[11px] text-slate-500">
+              Sponsor kill-list froze prior to broadcast; CIS-8 + CIS-8004 finalized and direct verify refuses at T1.
+            </p>
           </div>
           <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
             <div className="flex items-center gap-1.5 text-xs font-medium text-slate-400">
@@ -373,14 +437,18 @@ export function JudgeConsole({ receipt }: Props) {
             <div className="mono mt-1.5 text-xs font-semibold text-slate-100">
               {formatUtc(off.firstIssuerRefusalAt)}
             </div>
-            <p className="mt-1 text-[11px] text-slate-500">Official AAuth provider rejects fresh re-enroll after 60s cache TTL.</p>
+            <p className="mt-1 text-[11px] text-slate-500">
+              Official AAuth provider rejects fresh re-enroll after 60s cache TTL expires.
+            </p>
           </div>
           <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
             <div className="flex items-center gap-1.5 text-xs font-medium text-slate-400">
               <Clock className="h-3.5 w-3.5 text-amber-400" /> T3 · Pre-Revoke JWT Expiry (exp)
             </div>
             <div className="mono mt-1.5 text-xs font-semibold text-amber-300">{formatUtc(off.jwtExpIso)}</div>
-            <p className="mt-1 text-[11px] text-slate-500">Until T3, unmodified stateless AAuth resources still return HTTP 200.</p>
+            <p className="mt-1 text-[11px] text-slate-500">
+              {ghostWindowLabel}: until T3, unmodified stateless AAuth resources still return HTTP 200.
+            </p>
           </div>
         </div>
 
@@ -501,9 +569,9 @@ export function JudgeConsole({ receipt }: Props) {
             from your terminal or <span className="mono text-cyan-300">/api/diagnose</span> — zero private keys needed.
           </p>
           <div className="mono mt-4 rounded-xl border border-slate-800 bg-slate-950 p-3.5 text-xs text-emerald-300">
-            <div>$ npm run cli:diagnose</div>
+            <div>$ npm run cli:diagnose -- --run {receipt.runId}</div>
             <div className="mt-1 text-slate-500"># or JSON output for CI / alerting:</div>
-            <div>$ npm run cli:diagnose -- --json</div>
+            <div>$ npm run cli:diagnose -- --run {receipt.runId} --json</div>
           </div>
           <ul className="mt-4 space-y-1.5 text-xs text-slate-300">
             <li className="flex items-center gap-2">
@@ -513,8 +581,8 @@ export function JudgeConsole({ receipt }: Props) {
             </li>
             <li className="flex items-center gap-2">
               <Activity className="h-3.5 w-3.5 text-emerald-400" />
-              Guards against <span className="mono text-cyan-300">A → B → A</span> round-trip replay via{' '}
-              <span className="mono text-slate-100">custodyEpochTransferBlock</span>.
+              Guards against <span className="mono text-cyan-300">A → B → A</span> round-trip replay via tri-state{' '}
+              <span className="mono text-slate-100">custodyEpoch</span> verification (fail-closed on lookup error).
             </li>
             <li className="flex items-center gap-2">
               <Activity className="h-3.5 w-3.5 text-emerald-400" />
@@ -532,22 +600,33 @@ export function JudgeConsole({ receipt }: Props) {
             <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
               <div className="font-semibold text-white">1. Zero-Code Mainnet Profile Swap</div>
               <p className="mt-1 text-slate-400">
-                Switch <span className="mono text-cyan-300">MAINNET_PROFILE</span>: CIS-8{' '}
+                Switch to <span className="mono text-cyan-300">MAINNET_PROFILE</span>: CIS-8{' '}
                 <span className="mono">&lt;10081,0&gt;</span>, CIS-8004 <span className="mono">&lt;10082,0&gt;</span>,
                 AAuth <span className="mono">aauth.agentcards.site</span>, genesis{' '}
-                <span className="mono">9dd9ca4d...</span>. Canonical badge IDs isolate Testnet vs. Mainnet collisions.
+                <span className="mono">9dd9ca4d...</span>. Canonical badge IDs isolate Testnet vs. Mainnet state.
               </p>
             </div>
             <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
-              <div className="font-semibold text-white">2. Drop-In Resource &amp; Facilitator Middleware</div>
+              <div className="font-semibold text-white">2. Resource &amp; Facilitator Middleware + HSM</div>
               <p className="mt-1 text-slate-400">
-                Mount <span className="mono text-emerald-300">verifyConcordiumAgentToken()</span> on protected API
-                routes (closing the 1h JWT gap) and wrap x402 sponsor signers in{' '}
-                <span className="mono text-emerald-300">SponsoredSettlementGate</span> backed by Redis/Postgres + KMS/HSM.
+                <strong>After standard AAuth RFC 9421 + JWT signature/exp verification</strong>, mount{' '}
+                <span className="mono text-emerald-300">verifyConcordiumAgentToken()</span> on protected routes (closing
+                the 1h JWT gap) and wrap x402 sponsor signers in{' '}
+                <span className="mono text-emerald-300">SponsoredSettlementGate</span> backed by Postgres/Redis + KMS/HSM.
               </p>
             </div>
             <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
-              <div className="font-semibold text-white">3. Real-World Protocol Discovery</div>
+              <div className="font-semibold text-white">3. Enterprise Identity, PLT Stablecoins &amp; Lawful Disclosure</div>
+              <p className="mt-1 text-slate-400">
+                Upgrade agent owners to verified <span className="mono text-cyan-300">LEI corporate identity</span>,
+                settle post-transfer invoices in <span className="mono text-cyan-300">PLT stablecoins (USDR / EURR)</span>{' '}
+                via <span className="mono">@x402/concordium</span>, and preserve Concordium&apos;s{' '}
+                <span className="mono text-slate-200">lawful Anonymity Revoker disclosure boundaries</span> (zero PII in
+                memos or receipts; identity revealed only under statutory threshold court order).
+              </p>
+            </div>
+            <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+              <div className="font-semibold text-white">4. Real-World Protocol Discovery</div>
               <p className="mt-1 text-slate-400">
                 Live Testnet testing surfaced a double-length-prefix bug (<span className="mono">0x09 0x08</span>) in
                 hosted MCP <span className="mono">build_transfer</span>; OffboardZero ships a canonical CIS-2{' '}

@@ -114,6 +114,8 @@ export function encodeCis8004TransferParam(
 /**
  * Extracts only non-secret claims and a truncated fingerprint from an AAuth JWT.
  * Raw JWT strings and signing headers are intentionally excluded from persisted receipts.
+ * Preserves the distinction between absent `concordium` claim and present-but-malformed claim
+ * (aligned with Concordium/concordium-aauth-provider `packages/verify-concordium`).
  */
 export function redactJwtMetadata(jwt: string): RedactedJwtSummary {
   const parts = jwt.split('.');
@@ -121,25 +123,53 @@ export function redactJwtMetadata(jwt: string): RedactedJwtSummary {
     throw new Error('Malformed compact JWT (expected 3 dot-separated segments).');
   }
   const rawPayload = Buffer.from(parts[1], 'base64url').toString('utf8');
-  const claims = JSON.parse(rawPayload) as Record<string, unknown>;
+  const parsed: unknown = JSON.parse(rawPayload);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Malformed JWT payload: expected JSON object.');
+  }
+  const claims = parsed as Record<string, unknown>;
   const iss = typeof claims.iss === 'string' ? claims.iss : '';
   const sub = typeof claims.sub === 'string' ? claims.sub : '';
   const iat = typeof claims.iat === 'number' ? claims.iat : 0;
   const exp = typeof claims.exp === 'number' ? claims.exp : 0;
 
-  const rawCcd = claims.concordium;
+  const hasConcordiumKey = Object.prototype.hasOwnProperty.call(claims, 'concordium') && claims.concordium !== undefined;
   let concordiumClaim: RedactedJwtSummary['concordiumClaim'] = null;
-  if (rawCcd && typeof rawCcd === 'object' && !Array.isArray(rawCcd)) {
-    const rec = rawCcd as Record<string, unknown>;
-    const cis8 = rec.cis8 && typeof rec.cis8 === 'object' ? (rec.cis8 as Record<string, unknown>) : null;
-    if (typeof rec.network === 'string' && typeof rec.owner === 'string' && typeof rec.badge === 'string') {
-      concordiumClaim = {
-        network: rec.network,
-        owner: rec.owner,
-        badge: rec.badge,
-        cis8Namespace: typeof cis8?.namespace === 'string' ? cis8.namespace : 'aauth:agent',
-        cis8KeyType: typeof cis8?.key_type === 'string' ? cis8.key_type : 'ed25519',
-      };
+  let concordiumClaimMalformedReason: string | null = null;
+
+  if (hasConcordiumKey) {
+    const rawCcd = claims.concordium;
+    if (!rawCcd || typeof rawCcd !== 'object' || Array.isArray(rawCcd)) {
+      concordiumClaimMalformedReason = 'concordium claim must be a JSON object.';
+    } else {
+      const rec = rawCcd as Record<string, unknown>;
+      if (typeof rec.network !== 'string' || typeof rec.owner !== 'string' || typeof rec.badge !== 'string') {
+        concordiumClaimMalformedReason = 'concordium claim requires string network, owner, and badge fields.';
+      } else if (rec.cis8 === undefined) {
+        // Only apply legacy default when `cis8` is completely omitted.
+        concordiumClaim = {
+          network: rec.network,
+          owner: rec.owner,
+          badge: rec.badge,
+          cis8Namespace: 'aauth:agent',
+          cis8KeyType: 'ed25519',
+        };
+      } else if (!rec.cis8 || typeof rec.cis8 !== 'object' || Array.isArray(rec.cis8)) {
+        concordiumClaimMalformedReason = 'concordium.cis8 must be an object when present.';
+      } else {
+        const cis8 = rec.cis8 as Record<string, unknown>;
+        if (typeof cis8.namespace !== 'string' || cis8.namespace.length === 0 || typeof cis8.key_type !== 'string' || cis8.key_type.length === 0) {
+          concordiumClaimMalformedReason = 'concordium.cis8 requires non-empty string namespace and key_type when present.';
+        } else {
+          concordiumClaim = {
+            network: rec.network,
+            owner: rec.owner,
+            badge: rec.badge,
+            cis8Namespace: cis8.namespace,
+            cis8KeyType: cis8.key_type,
+          };
+        }
+      }
     }
   }
 
@@ -165,6 +195,8 @@ export function redactJwtMetadata(jwt: string): RedactedJwtSummary {
     iatIso: iat > 0 ? new Date(iat * 1000).toISOString() : '',
     expIso: exp > 0 ? new Date(exp * 1000).toISOString() : '',
     tokenFingerprintSha256Prefix: fingerprint,
+    concordiumClaimPresent: hasConcordiumKey,
+    concordiumClaimMalformedReason,
     concordiumClaim,
     cnfPublicKeyHex,
   };
@@ -172,12 +204,17 @@ export function redactJwtMetadata(jwt: string): RedactedJwtSummary {
 
 /**
  * Decodes Concordium Base58Check CIS-2 short badge addresses (used inside CAIP-19
- * `ccd:<genesis>/cis-2:<shortAddress>` claims) into { index, subindex, tokenId }.
+ * `ccd:<genesis>/cis-2:<shortAddress>` claims) with strict length and canonical u64 LEB128 bounds.
  */
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const BASE58_MAP = new Map<string, bigint>([...BASE58_ALPHABET].map((c, i) => [c, BigInt(i)]));
+const MAX_CIS2_SHORT_ADDRESS_LEN = 128;
+const MAX_U64 = 0xffff_ffff_ffff_ffffn;
 
 function base58CheckDecode(input: string): Buffer {
+  if (input.length === 0 || input.length > MAX_CIS2_SHORT_ADDRESS_LEN) {
+    throw new Error(`CIS-2 short address length out of bounds (${input.length}).`);
+  }
   let num = 0n;
   for (const ch of input) {
     const val = BASE58_MAP.get(ch);
@@ -203,26 +240,38 @@ function base58CheckDecode(input: string): Buffer {
   return payload;
 }
 
-function readLeb128(buf: Buffer, offset: number): { value: bigint; nextOffset: number } {
+function readCanonicalU64Leb128(buf: Buffer, offset: number): { value: bigint; nextOffset: number } {
   let value = 0n;
   let shift = 0n;
   let pos = offset;
+  let byteCount = 0;
   while (pos < buf.length) {
     const byte = buf[pos];
     pos += 1;
+    byteCount += 1;
+    if (byteCount > 10) {
+      throw new Error('LEB128 exceeds u64 width.');
+    }
+    if (byteCount === 10 && byte > 0x01) {
+      throw new Error('LEB128 10th byte overflows u64.');
+    }
+    // Reject non-minimal trailing zero continuation byte
+    if (byteCount > 1 && byte === 0x00) {
+      throw new Error('Non-canonical overlong LEB128 encoding.');
+    }
     value |= BigInt(byte & 0x7f) << shift;
     if ((byte & 0x80) === 0) {
+      if (value > MAX_U64) throw new Error('LEB128 value overflows u64.');
       return { value, nextOffset: pos };
     }
     shift += 7n;
-    if (shift > 64n) throw new Error('LEB128 overflow');
   }
   throw new Error('Truncated LEB128');
 }
 
 export function parseCis2ShortBadgeAddress(shortAddress: string): {
-  index: number;
-  subindex: number;
+  index: bigint;
+  subindex: bigint;
   tokenId: string;
 } {
   const payload = base58CheckDecode(shortAddress);
@@ -230,16 +279,16 @@ export function parseCis2ShortBadgeAddress(shortAddress: string): {
   if (payload[0] !== 0x02) {
     throw new Error(`Unexpected CIS-2 address version byte: ${payload[0]}`);
   }
-  const idx = readLeb128(payload, 1);
-  const sub = readLeb128(payload, idx.nextOffset);
+  const idx = readCanonicalU64Leb128(payload, 1);
+  const sub = readCanonicalU64Leb128(payload, idx.nextOffset);
   const tokenBytes = payload.subarray(sub.nextOffset);
   if (tokenBytes.length !== 8) {
     throw new Error(`Expected 8-byte u64 tokenId in CIS-2 badge address, got ${tokenBytes.length} bytes.`);
   }
   const tokenId = tokenBytes.readBigUInt64LE().toString();
   return {
-    index: Number(idx.value),
-    subindex: Number(sub.value),
+    index: idx.value,
+    subindex: sub.value,
     tokenId,
   };
 }

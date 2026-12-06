@@ -1,4 +1,4 @@
-import type { ExternalKeySpec, NetworkProfile, OnChainAgentRecord, OnChainCis8Binding } from '../core';
+import type { CustodyEpochState, ExternalKeySpec, NetworkProfile, OnChainAgentRecord, OnChainCis8Binding } from '../core';
 
 interface JsonRpcResponse {
   jsonrpc: string;
@@ -49,7 +49,18 @@ function extractBuiltContractCall(raw: unknown, label: string): BuiltContractCal
   };
 }
 
+function parseStrictStatus(raw: unknown, context: string): 'Active' | 'Revoked' {
+  if (typeof raw !== 'string') {
+    throw new Error(`Missing on-chain status in ${context}.`);
+  }
+  const lowered = raw.trim().toLowerCase();
+  if (lowered === 'active') return 'Active';
+  if (lowered === 'revoked') return 'Revoked';
+  throw new Error(`Unrecognized on-chain status "${raw}" in ${context}.`);
+}
+
 function parseAgentRecord(raw: unknown): OnChainAgentRecord | null {
+  if (raw === null || raw === undefined) return null;
   const root = asRecord(raw);
   const node = asRecord(root.agent ?? root);
   const tokenIdRaw = node.token_id ?? root.token_id;
@@ -58,8 +69,7 @@ function parseAgentRecord(raw: unknown): OnChainAgentRecord | null {
     return null;
   }
 
-  const rawStatus = String(node.status ?? root.status ?? 'Active');
-  const status: 'Active' | 'Revoked' = rawStatus.toLowerCase() === 'revoked' ? 'Revoked' : 'Active';
+  const status = parseStrictStatus(node.status ?? root.status, `agent_of(#${String(tokenIdRaw)})`);
 
   return {
     tokenId: String(tokenIdRaw),
@@ -71,7 +81,7 @@ function parseAgentRecord(raw: unknown): OnChainAgentRecord | null {
     registeredAt: asStringOrNull(node.registered_at ?? root.registered_at),
     revokedAt: asStringOrNull(node.revoked_at ?? root.revoked_at),
     revocationReason: asStringOrNull(node.revocation_reason ?? root.revocation_reason),
-    lastTransferBlockHeight: null,
+    custodyEpoch: { state: 'unknown', reason: 'agent_history_not_loaded' },
   };
 }
 
@@ -255,39 +265,61 @@ export class AgentRegistryMcpClient {
   }
 
   public async getAgent(tokenId: string): Promise<OnChainAgentRecord | null> {
-    const [agentRaw, walletRaw, historyRaw] = await Promise.all([
-      this.callTool('agent_of', { network: this.profile.id, token_id: tokenId }),
-      this.callTool('get_agent_wallet', { network: this.profile.id, token_id: tokenId }).catch(() => null),
-      this.callTool('agent_history', { network: this.profile.id, token_id: tokenId }).catch(() => null),
-    ]);
-
+    const agentRaw = await this.callTool('agent_of', { network: this.profile.id, token_id: tokenId });
     const record = parseAgentRecord(agentRaw);
     if (!record) return null;
 
-    const walletNode = asRecord(walletRaw);
-    const explicitWallet = asStringOrNull(walletNode.agent_wallet ?? walletNode.wallet);
-    if (walletRaw !== null && ('agent_wallet' in walletNode || 'wallet' in walletNode)) {
-      record.agentWallet = explicitWallet;
-    }
+    const [walletSettled, historySettled] = await Promise.allSettled([
+      this.callTool('get_agent_wallet', { network: this.profile.id, token_id: tokenId }),
+      this.callTool('agent_history', { network: this.profile.id, token_id: tokenId }),
+    ]);
 
-    const histNode = asRecord(historyRaw);
-    const events = Array.isArray(histNode.events)
-      ? histNode.events
-      : Array.isArray(histNode.history)
-        ? histNode.history
-        : [];
-    let maxTransferBlock: number | null = null;
-    for (const ev of events) {
-      const rec = asRecord(ev);
-      const kind = String(rec.event_name ?? rec.event_type ?? rec.kind ?? rec.type ?? '').toLowerCase();
-      if (kind.includes('transfer')) {
-        const bh = Number(rec.block_height ?? rec.blockHeight ?? rec.height);
-        if (Number.isFinite(bh) && (maxTransferBlock === null || bh > maxTransferBlock)) {
-          maxTransferBlock = bh;
-        }
+    if (walletSettled.status === 'fulfilled' && walletSettled.value !== null) {
+      const walletNode = asRecord(walletSettled.value);
+      if ('agent_wallet' in walletNode || 'wallet' in walletNode) {
+        record.agentWallet = asStringOrNull(walletNode.agent_wallet ?? walletNode.wallet);
       }
     }
-    record.lastTransferBlockHeight = maxTransferBlock;
+
+    // Never turn an agent_history failure into "no transfers" — return explicit `unknown` so the sponsor gate fails closed.
+    let custodyEpoch: CustodyEpochState;
+    if (historySettled.status !== 'fulfilled' || historySettled.value === null) {
+      const reason =
+        historySettled.status === 'rejected'
+          ? historySettled.reason instanceof Error
+            ? historySettled.reason.message
+            : String(historySettled.reason)
+          : 'agent_history_empty';
+      custodyEpoch = { state: 'unknown', reason };
+    } else {
+      const histNode = asRecord(historySettled.value);
+      const events = Array.isArray(histNode.events)
+        ? histNode.events
+        : Array.isArray(histNode.history)
+          ? histNode.history
+          : null;
+      if (!events) {
+        custodyEpoch = { state: 'unknown', reason: 'agent_history_missing_events_array' };
+      } else {
+        let maxTransferBlock: number | null = null;
+        for (const ev of events) {
+          const rec = asRecord(ev);
+          const kind = String(rec.event_name ?? rec.event_type ?? rec.kind ?? rec.type ?? '').toLowerCase();
+          if (kind.includes('transfer')) {
+            const bh = Number(rec.block_height ?? rec.blockHeight ?? rec.height);
+            if (Number.isFinite(bh) && (maxTransferBlock === null || bh > maxTransferBlock)) {
+              maxTransferBlock = bh;
+            }
+          }
+        }
+        custodyEpoch =
+          maxTransferBlock !== null
+            ? { state: 'transferred', lastTransferBlockHeight: maxTransferBlock }
+            : { state: 'no_transfers' };
+      }
+    }
+
+    record.custodyEpoch = custodyEpoch;
     return record;
   }
 
@@ -309,6 +341,11 @@ export class AgentRegistryMcpClient {
     return this.getAgent(parsed.tokenId);
   }
 
+  /**
+   * Returns an active or revoked binding, or `null` ONLY when the MCP call succeeded
+   * cleanly and confirmed no binding exists. Transport/RPC errors throw so callers never
+   * misinterpret service outages as confirmed revocation.
+   */
   public async getCis8Binding(key: ExternalKeySpec): Promise<OnChainCis8Binding | null> {
     const raw = await this.callTool('owner_of_key', {
       network: this.profile.id,
@@ -318,12 +355,11 @@ export class AgentRegistryMcpClient {
         public_key_hex: key.publicKeyHex,
       },
     });
-    if (!raw) return null;
+    if (raw === null) return null;
     const node = asRecord(raw);
     const owner = asStringOrNull(node.owner ?? node.account ?? node.concordium_account);
-    const foundFlag = node.found;
-    if (foundFlag === false || !owner) {
-      if (String(node.status ?? '').toLowerCase() === 'revoked') {
+    if (node.found === false || !owner) {
+      if (typeof node.status === 'string' && node.status.trim().toLowerCase() === 'revoked') {
         return {
           owner: owner ?? '',
           externalKey: key,
@@ -333,11 +369,11 @@ export class AgentRegistryMcpClient {
       }
       return null;
     }
-    const rawStatus = String(node.status ?? 'Active').toLowerCase();
+    const status = parseStrictStatus(node.status, 'owner_of_key');
     return {
       owner,
       externalKey: key,
-      status: rawStatus === 'revoked' ? 'Revoked' : 'Active',
+      status,
       lastUpdated: asStringOrNull(node.updated_at ?? node.registered_at),
     };
   }

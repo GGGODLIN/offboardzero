@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
+  FileGateStateStore,
   MAINNET_PROFILE,
   SponsoredSettlementGate,
   TESTNET_PROFILE,
@@ -11,6 +15,7 @@ import {
   parseCis2ShortBadgeAddress,
   planOffboardNextStep,
   planTransferNextStep,
+  reassignInvoiceCreditor,
   redactJwtMetadata,
   verifyConcordiumAgentToken,
   type ChainStateLookup,
@@ -21,6 +26,7 @@ import {
   type RunReceipt,
   type TxReceipt,
 } from '../index';
+import { classifyReenrollOutcome, parseRetryAfterSeconds } from '../../concordium/aauth-client';
 
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 
@@ -74,7 +80,12 @@ const OWNER_A = '44YWY8aSF3vhxvZ8168G9RePgc1DRGfLQbSFoXf6koBKoRAYXb';
 const OWNER_B = '3mgeQLLsqDrzHqSTxn4uEFBzsSHPG3Dkg94FPmyb9gUEU3LpvF';
 const SPONSOR = '4PHWXGaNLG2AuwG1oPRQNmCtftvXxj1VMBQWyZES2s9UAD4GZe';
 
-function makeValidJwt(tokenId = 1813n, owner = OWNER_A, network = TESTNET_PROFILE.caip2, contractIndex = 12802): string {
+function makeValidJwt(
+  tokenId = 1813n,
+  owner = OWNER_A,
+  network = TESTNET_PROFILE.caip2,
+  contractIndex = 12802,
+): string {
   const shortAddr = buildTestCis2ShortAddress(contractIndex, 0, tokenId);
   return buildMockJwt({
     iss: TESTNET_PROFILE.aauthIssuer,
@@ -114,7 +125,7 @@ function makeTxReceipt(step: TxReceipt['step'], txHash: string, blockHeight = 10
   };
 }
 
-describe('canonical IDs, CIS-8004 transfer encoding, and JWT redaction', () => {
+describe('canonical IDs, CIS-8004 transfer encoding, CIS-2 decoder bounds, and JWT redaction', () => {
   it('isolates colliding tokenIds across Testnet and Mainnet', () => {
     const testId = buildCanonicalBadgeId(TESTNET_PROFILE.genesisHash, TESTNET_PROFILE.cis8004, '42');
     const mainId = buildCanonicalBadgeId(MAINNET_PROFILE.genesisHash, MAINNET_PROFILE.cis8004, '42');
@@ -130,22 +141,41 @@ describe('canonical IDs, CIS-8004 transfer encoding, and JWT redaction', () => {
     const from = new Uint8Array(32).fill(0xaa);
     const to = new Uint8Array(32).fill(0xbb);
     const hex = encodeCis8004TransferParam(1814n, from, to);
-    // count=1 (0100), tokenIdLen=8 (08), 1814 LE (1607000000000000), amount=1 (01), Account(00)+32B, Account(00)+32B, dataLen=0 (0000)
     expect(hex.startsWith('01000816070000000000000100')).toBe(true);
     expect(hex.endsWith('0000')).toBe(true);
     expect(hex.length).toBe((2 + 1 + 8 + 1 + 1 + 32 + 1 + 32 + 2) * 2);
   });
 
-  it('decodes CIS-2 short badge address and redacts JWT without leaking raw token', () => {
+  it('decodes valid CIS-2 badge address as bigint and rejects overlong LEB128 / oversized Base58Check', () => {
     const shortAddr = buildTestCis2ShortAddress(12802, 0, 1813n);
-    expect(parseCis2ShortBadgeAddress(shortAddr)).toEqual({ index: 12802, subindex: 0, tokenId: '1813' });
+    expect(parseCis2ShortBadgeAddress(shortAddr)).toEqual({ index: 12802n, subindex: 0n, tokenId: '1813' });
 
+    // Oversized Base58 string rejected before BigInt loop
+    expect(() => parseCis2ShortBadgeAddress('1'.repeat(200))).toThrow(/out of bounds/i);
+
+    // Non-canonical overlong LEB128 (0x81 0x00 instead of 0x01)
+    const idBuf = Buffer.alloc(8);
+    idBuf.writeBigUInt64LE(1n);
+    const overlongPayload = Buffer.concat([Buffer.from([0x02, 0x81, 0x00, 0x00]), idBuf]);
+    expect(() => parseCis2ShortBadgeAddress(base58CheckEncode(overlongPayload))).toThrow(/Non-canonical/i);
+  });
+
+  it('redacts JWT without leaking raw token and distinguishes absent vs malformed concordium claim', () => {
     const jwt = makeValidJwt(1813n);
     const summary = redactJwtMetadata(jwt);
+    expect(summary.concordiumClaimPresent).toBe(true);
     expect(summary.concordiumClaim?.owner).toBe(OWNER_A);
     expect(summary.cnfPublicKeyHex).toBe(PUBKEY_HEX);
     expect(summary.tokenFingerprintSha256Prefix).toHaveLength(16);
     expect(JSON.stringify(summary)).not.toContain('mock-signature-never-persisted-raw');
+
+    const absentJwt = buildMockJwt({ iss: 'https://example.com', sub: 'a', iat: 1, exp: 2 });
+    expect(redactJwtMetadata(absentJwt).concordiumClaimPresent).toBe(false);
+
+    const malformedJwt = buildMockJwt({ iss: 'https://example.com', concordium: { network: TESTNET_PROFILE.caip2 } });
+    const malSummary = redactJwtMetadata(malformedJwt);
+    expect(malSummary.concordiumClaimPresent).toBe(true);
+    expect(malSummary.concordiumClaimMalformedReason).toBeTruthy();
   });
 });
 
@@ -160,7 +190,7 @@ describe('verifyConcordiumAgentToken', () => {
     registeredAt: '2026-12-06T09:00:00Z',
     revokedAt: null,
     revocationReason: null,
-    lastTransferBlockHeight: null,
+    custodyEpoch: { state: 'no_transfers' },
   };
   const baseBinding: OnChainCis8Binding = {
     owner: OWNER_A,
@@ -193,6 +223,37 @@ describe('verifyConcordiumAgentToken', () => {
       expect(res.tokenId).toBe('1813');
       expect(res.owner).toBe(OWNER_A);
     }
+  });
+
+  it('returns no_claim when concordium absent, and refused(malformed_claim) when present but incomplete or invalid cis8', async () => {
+    const noClaimJwt = buildMockJwt({ iss: TESTNET_PROFILE.aauthIssuer, sub: 'x', iat: 1, exp: 2 });
+    expect(await verifyConcordiumAgentToken(noClaimJwt, { profile: TESTNET_PROFILE, reader: makeReader() })).toEqual({
+      status: 'no_claim',
+    });
+
+    const partialClaimJwt = buildMockJwt({
+      iss: TESTNET_PROFILE.aauthIssuer,
+      concordium: { network: TESTNET_PROFILE.caip2, owner: OWNER_A },
+    });
+    expect(await verifyConcordiumAgentToken(partialClaimJwt, { profile: TESTNET_PROFILE, reader: makeReader() })).toMatchObject({
+      status: 'refused',
+      reason: 'malformed_claim',
+    });
+
+    const badCis8Jwt = buildMockJwt({
+      iss: TESTNET_PROFILE.aauthIssuer,
+      cnf: { jwk: { kty: 'OKP', crv: 'Ed25519', x: PUBKEY_B64U } },
+      concordium: {
+        network: TESTNET_PROFILE.caip2,
+        owner: OWNER_A,
+        badge: `${TESTNET_PROFILE.caip2}/cis-2:${buildTestCis2ShortAddress(12802, 0, 1813n)}`,
+        cis8: { namespace: 'aauth:agent' }, // missing key_type!
+      },
+    });
+    expect(await verifyConcordiumAgentToken(badCis8Jwt, { profile: TESTNET_PROFILE, reader: makeReader() })).toMatchObject({
+      status: 'refused',
+      reason: 'malformed_claim',
+    });
   });
 
   it('returns refused(badge_not_active) after CIS-8004 revoke and refused(key_binding_revoked) after CIS-8 revoke', async () => {
@@ -252,11 +313,10 @@ describe('crash-resumable lifecycle state machines', () => {
     registeredAt: null,
     revokedAt: null,
     revocationReason: null,
-    lastTransferBlockHeight: null,
+    custodyEpoch: { state: 'no_transfers' },
   };
 
   it('enforces freeze -> drain -> CIS-8 revoke -> CIS-8004 revoke and resumes cleanly after mid-flight crash', () => {
-    // 1. Must freeze before anything else
     expect(
       planOffboardNextStep(
         { canonicalBadgeId: canonical, freezeMode: 'ACTIVE', inFlightInvoiceCount: 0, cis8RevokeTx: null, cis8004RevokeTx: null },
@@ -265,7 +325,6 @@ describe('crash-resumable lifecycle state machines', () => {
       ).action,
     ).toBe('FREEZE_LOCAL');
 
-    // 2. Must drain in-flight invoices before revoking
     expect(
       planOffboardNextStep(
         { canonicalBadgeId: canonical, freezeMode: 'FROZEN_OFFBOARDING', inFlightInvoiceCount: 1, cis8RevokeTx: null, cis8004RevokeTx: null },
@@ -274,7 +333,6 @@ describe('crash-resumable lifecycle state machines', () => {
       ).action,
     ).toBe('WAIT_INFLIGHT');
 
-    // 3. Crash after CIS-8 finalized on-chain: skips CIS-8 and goes straight to CIS-8004 revoke
     expect(
       planOffboardNextStep(
         { canonicalBadgeId: canonical, freezeMode: 'FROZEN_OFFBOARDING', inFlightInvoiceCount: 0, cis8RevokeTx: null, cis8004RevokeTx: null },
@@ -283,7 +341,6 @@ describe('crash-resumable lifecycle state machines', () => {
       ).action,
     ).toBe('SUBMIT_CIS8004_REVOKE');
 
-    // 4. Both revoked -> permanent completion
     expect(
       planOffboardNextStep(
         { canonicalBadgeId: canonical, freezeMode: 'FROZEN_OFFBOARDING', inFlightInvoiceCount: 0, cis8RevokeTx: null, cis8004RevokeTx: null },
@@ -306,16 +363,14 @@ describe('crash-resumable lifecycle state machines', () => {
 
     expect(planTransferNextStep(baseOp, activeBadge).action).toBe('SUBMIT_CIS8004_TRANSFER');
 
-    // After transfer finalized, CIS-8004 clears agentWallet to null
     const afterTransfer: OnChainAgentRecord = {
       ...activeBadge,
       ownerAccount: OWNER_B,
       agentWallet: null,
-      lastTransferBlockHeight: 777,
+      custodyEpoch: { state: 'transferred', lastTransferBlockHeight: 777 },
     };
     expect(planTransferNextStep(baseOp, afterTransfer).action).toBe('SUBMIT_SET_WALLET_B');
 
-    // After Owner B sets wallet -> ready
     const afterSetWallet: OnChainAgentRecord = { ...afterTransfer, agentWallet: OWNER_B };
     expect(planTransferNextStep(baseOp, afterSetWallet)).toMatchObject({
       action: 'COMPLETE_TRANSFER_READY',
@@ -324,7 +379,7 @@ describe('crash-resumable lifecycle state machines', () => {
   });
 });
 
-describe('SponsoredSettlementGate safety invariants', () => {
+describe('SponsoredSettlementGate persistence, safety, and reconciliation invariants', () => {
   const canonical = buildCanonicalBadgeId(TESTNET_PROFILE.genesisHash, TESTNET_PROFILE.cis8004, '1814');
 
   function makeInvoice(overrides: Partial<InvoiceSnapshot> = {}): InvoiceSnapshot {
@@ -345,6 +400,15 @@ describe('SponsoredSettlementGate safety invariants', () => {
     };
   }
 
+  function makePayloadCheck(inv: InvoiceSnapshot, hasMemo = false) {
+    return {
+      asset: 'CCD',
+      amountMicroCcd: inv.amountMicroCcd,
+      payTo: inv.payTo,
+      hasMemo,
+    };
+  }
+
   function makeLookup(agent: OnChainAgentRecord | null): ChainStateLookup {
     return {
       readBadgeState: async () => ({ ok: true, agent, observedBlockHeight: 120 }),
@@ -361,17 +425,18 @@ describe('SponsoredSettlementGate safety invariants', () => {
     registeredAt: null,
     revokedAt: null,
     revocationReason: null,
-    lastTransferBlockHeight: null,
+    custodyEpoch: { state: 'no_transfers' },
   };
 
-  it('rejects transferWithMemo payloads and blocks revoked badges on kill-list with zero sponsor signing', async () => {
+  it('rejects transferWithMemo, payload mismatch, and enforces terminal REVOKED_PERMANENT freeze', async () => {
     const gate = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-1');
     let signCalled = false;
 
+    const invMemo = makeInvoice({ invoiceId: 'inv-memo' });
     const memoRes = await gate.settleInvoice(
       {
-        invoice: makeInvoice({ invoiceId: 'inv-memo' }),
-        hasMemo: true,
+        invoice: invMemo,
+        payloadCheck: makePayloadCheck(invMemo, true),
         executeSponsoredSettlement: async () => {
           signCalled = true;
           return { success: true, txHash: '01'.repeat(32), blockHeight: 121 };
@@ -382,11 +447,29 @@ describe('SponsoredSettlementGate safety invariants', () => {
     expect(memoRes.decision).toBe('BLOCKED_MEMO_FORBIDDEN');
     expect(signCalled).toBe(false);
 
-    await gate.setFreezeMode(canonical, '1814', 'REVOKED_PERMANENT', 'Offboarded');
+    const invTamper = makeInvoice({ invoiceId: 'inv-tamper' });
+    const tamperRes = await gate.settleInvoice(
+      {
+        invoice: invTamper,
+        payloadCheck: { asset: 'CCD', amountMicroCcd: '999999999', payTo: OWNER_B, hasMemo: false },
+        executeSponsoredSettlement: async () => {
+          signCalled = true;
+          return { success: true, txHash: '01'.repeat(32), blockHeight: 121 };
+        },
+      },
+      makeLookup(baseAgent),
+    );
+    expect(tamperRes.decision).toBe('BLOCKED_PAYLOAD_MISMATCH');
+    expect(signCalled).toBe(false);
+
+    await gate.setFreezeMode('1814', 'REVOKED_PERMANENT', 'Offboarded');
+    await expect(gate.setFreezeMode('1814', 'ACTIVE', 'Attempt unfreeze')).rejects.toThrow(/REVOKED_PERMANENT/);
+
+    const invKill = makeInvoice({ invoiceId: 'inv-kill' });
     const killRes = await gate.settleInvoice(
       {
-        invoice: makeInvoice({ invoiceId: 'inv-kill' }),
-        hasMemo: false,
+        invoice: invKill,
+        payloadCheck: makePayloadCheck(invKill),
         executeSponsoredSettlement: async () => {
           signCalled = true;
           return { success: true, txHash: '02'.repeat(32), blockHeight: 122 };
@@ -399,59 +482,130 @@ describe('SponsoredSettlementGate safety invariants', () => {
     expect(signCalled).toBe(false);
   });
 
-  it('catches A -> B -> A round-trip ownership transfer via custodyEpochTransferBlock', async () => {
+  it('fails closed on unknown custody history and catches A -> B -> A round-trip via custodyEpoch', async () => {
     const gate = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-1');
-    // Invoice accepted before any transfer (epoch=null); later badge went A -> B -> A (epoch=555)
-    const res = await gate.settleInvoice(
+
+    const invUnknown = makeInvoice({ invoiceId: 'inv-unknown-hist' });
+    const unknownRes = await gate.settleInvoice(
       {
-        invoice: makeInvoice({ invoiceId: 'inv-roundtrip', custodyEpochTransferBlock: null }),
-        hasMemo: false,
+        invoice: invUnknown,
+        payloadCheck: makePayloadCheck(invUnknown),
         executeSponsoredSettlement: async () => ({ success: true, txHash: '03'.repeat(32), blockHeight: 560 }),
       },
-      makeLookup({ ...baseAgent, ownerAccount: OWNER_A, agentWallet: OWNER_A, lastTransferBlockHeight: 555 }),
+      makeLookup({ ...baseAgent, custodyEpoch: { state: 'unknown', reason: 'mcp_502' } }),
     );
-    expect(res.decision).toBe('HALTED_EPOCH_CHANGED');
-    expect(res.sponsorSignAttempted).toBe(false);
+    expect(unknownRes.decision).toBe('BLOCKED_CHAIN_UNCONFIRMED');
+
+    const invRoundTrip = makeInvoice({ invoiceId: 'inv-roundtrip', custodyEpochTransferBlock: null });
+    const roundTripRes = await gate.settleInvoice(
+      {
+        invoice: invRoundTrip,
+        payloadCheck: makePayloadCheck(invRoundTrip),
+        executeSponsoredSettlement: async () => ({ success: true, txHash: '03'.repeat(32), blockHeight: 560 }),
+      },
+      makeLookup({
+        ...baseAgent,
+        ownerAccount: OWNER_A,
+        agentWallet: OWNER_A,
+        custodyEpoch: { state: 'transferred', lastTransferBlockHeight: 555 },
+      }),
+    );
+    expect(roundTripRes.decision).toBe('HALTED_EPOCH_CHANGED');
+    expect(roundTripRes.sponsorSignAttempted).toBe(false);
   });
 
-  it('prevents double-pay after broadcast timeout and serializes concurrent freeze vs settlement', async () => {
+  it('persists PENDING_RECONCILE and REVOKED_PERMANENT across gate restarts and reconciles cleanly', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'offboardzero-gate-'));
+    try {
+      const stateFile = join(dir, 'gate.json');
+      let attempts = 0;
+
+      // Process 1: broadcast times out -> persisted PENDING_RECONCILE
+      const gate1 = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-1', new FileGateStateStore(stateFile));
+      const inv = makeInvoice({ invoiceId: 'inv-restart-1' });
+      const first = await gate1.settleInvoice(
+        {
+          invoice: inv,
+          payloadCheck: makePayloadCheck(inv),
+          executeSponsoredSettlement: async () => {
+            attempts += 1;
+            return {
+              success: false,
+              txHash: '04'.repeat(32),
+              blockHeight: null,
+              timedOutAfterBroadcast: true,
+              errorReason: '502 timeout',
+            };
+          },
+        },
+        makeLookup(baseAgent),
+      );
+      expect(first.decision).toBe('PENDING_RECONCILE');
+      expect(gate1.countInFlightForBadge(canonical)).toBe(1);
+
+      // Process 2 (fresh gate reading same stateFile): retry MUST NOT double-sign!
+      const gate2 = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-1', new FileGateStateStore(stateFile));
+      const second = await gate2.settleInvoice(
+        {
+          invoice: inv,
+          payloadCheck: makePayloadCheck(inv),
+          executeSponsoredSettlement: async () => {
+            attempts += 1;
+            return { success: true, txHash: '05'.repeat(32), blockHeight: 125 };
+          },
+        },
+        makeLookup(baseAgent),
+      );
+      expect(second.decision).toBe('PENDING_RECONCILE');
+      expect(attempts).toBe(1);
+
+      // Explicit reconciliation marks invoice settled -> subsequent calls return settled receipt without re-signing
+      await gate2.reconcilePendingInvoice('inv-restart-1', {
+        resolution: 'finalized_success',
+        txHash: '04'.repeat(32),
+      });
+      expect(gate2.countInFlightForBadge(canonical)).toBe(0);
+      const afterReconcile = await gate2.settleInvoice(
+        {
+          invoice: inv,
+          payloadCheck: makePayloadCheck(inv),
+          executeSponsoredSettlement: async () => {
+            attempts += 1;
+            return { success: true, txHash: '09'.repeat(32), blockHeight: 130 };
+          },
+        },
+        makeLookup(baseAgent),
+      );
+      expect(afterReconcile.decision).toBe('SETTLED_FINALIZED');
+      expect(afterReconcile.txHash).toBe('04'.repeat(32));
+      expect(attempts).toBe(1);
+
+      // Reassigned creditor invoice version increments cleanly
+      const reassigned = reassignInvoiceCreditor(inv, {
+        newInvoiceId: 'inv-restart-1-v2',
+        newOwnerAccount: OWNER_B,
+        newAgentWallet: OWNER_B,
+        newCustodyEpochTransferBlock: 777,
+        acceptedAtBlockHeight: 778,
+      });
+      expect(reassigned.version).toBe(2);
+      expect(reassigned.reassignedFromInvoiceId).toBe('inv-restart-1');
+      expect(reassigned.payTo).toBe(OWNER_B);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('serializes concurrent freeze vs settlement per badge', async () => {
     const gate = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-1');
-    let attempts = 0;
-
-    // 1. Timeout after broadcast locks invoice as PENDING_RECONCILE; retry must NOT re-sign!
-    const first = await gate.settleInvoice(
-      {
-        invoice: makeInvoice({ invoiceId: 'inv-timeout' }),
-        hasMemo: false,
-        executeSponsoredSettlement: async () => {
-          attempts += 1;
-          return { success: false, txHash: '04'.repeat(32), blockHeight: null, timedOutAfterBroadcast: true, errorReason: '502 timeout' };
-        },
-      },
-      makeLookup(baseAgent),
-    );
-    expect(first.decision).toBe('PENDING_RECONCILE');
-
-    const second = await gate.settleInvoice(
-      {
-        invoice: makeInvoice({ invoiceId: 'inv-timeout' }),
-        hasMemo: false,
-        executeSponsoredSettlement: async () => {
-          attempts += 1;
-          return { success: true, txHash: '05'.repeat(32), blockHeight: 125 };
-        },
-      },
-      makeLookup(baseAgent),
-    );
-    expect(second.decision).toBe('PENDING_RECONCILE');
-    expect(attempts).toBe(1);
-
-    // 2. Race: freeze runs right behind an in-flight lock; subsequent invoice sees FROZEN_OFFBOARDING
     const order: string[] = [];
+    const inv1 = makeInvoice({ invoiceId: 'inv-race-1' });
+    const inv2 = makeInvoice({ invoiceId: 'inv-race-2' });
+
     const slowSettle = gate.settleInvoice(
       {
-        invoice: makeInvoice({ invoiceId: 'inv-race-1' }),
-        hasMemo: false,
+        invoice: inv1,
+        payloadCheck: makePayloadCheck(inv1),
         executeSponsoredSettlement: async () => {
           await new Promise((r) => setTimeout(r, 15));
           order.push('settle-1-done');
@@ -460,13 +614,13 @@ describe('SponsoredSettlementGate safety invariants', () => {
       },
       makeLookup(baseAgent),
     );
-    const freezeOp = gate.setFreezeMode(canonical, '1814', 'FROZEN_OFFBOARDING', 'Emergency').then(() => {
+    const freezeOp = gate.setFreezeMode('1814', 'FROZEN_OFFBOARDING', 'Emergency').then(() => {
       order.push('freeze-done');
     });
     const postFreezeSettle = gate.settleInvoice(
       {
-        invoice: makeInvoice({ invoiceId: 'inv-race-2' }),
-        hasMemo: false,
+        invoice: inv2,
+        payloadCheck: makePayloadCheck(inv2),
         executeSponsoredSettlement: async () => {
           order.push('settle-2-should-never-run');
           return { success: true, txHash: '07'.repeat(32), blockHeight: 127 };
@@ -482,11 +636,26 @@ describe('SponsoredSettlementGate safety invariants', () => {
   });
 });
 
-describe('diagnoseRun 3-minute root cause evaluator', () => {
-  it('flags genesis mismatch and passes healthy receipts', () => {
+describe('AAuth classification and diagnoseRun strict live checks', () => {
+  it('treats AAuth 503 as not_confirmed (never refused) and parses Retry-After cleanly', () => {
+    expect(classifyReenrollOutcome(503, 'http_503')).toBe('not_confirmed');
+    expect(classifyReenrollOutcome(429, 'rate_limited')).toBe('rate_limited');
+    expect(classifyReenrollOutcome(403, 'no_badge')).toBe('refused');
+    expect(classifyReenrollOutcome(403, 'hint_mismatch')).toBe('refused');
+    expect(classifyReenrollOutcome(403, 'unexpected_proxy_block')).toBe('not_confirmed');
+    expect(parseRetryAfterSeconds('12')).toBe(12);
+    expect(parseRetryAfterSeconds('120')).toBe(60);
+  });
+
+  it('requires live tx finality, rejects missing entries / unknown CIS-8 / inactive transfer badge, and clears trusted block on genesis mismatch', () => {
     const canonicalOff = buildCanonicalBadgeId(TESTNET_PROFILE.genesisHash, TESTNET_PROFILE.cis8004, '1813');
     const canonicalXfer = buildCanonicalBadgeId(TESTNET_PROFILE.genesisHash, TESTNET_PROFILE.cis8004, '1814');
     const summary = redactJwtMetadata(makeValidJwt(1813n));
+
+    const txHashes = ['11', '12', '13', '14', '21', '22', '23', '24'].map((p) => p.repeat(32));
+    const allLiveTxs = Object.fromEntries(
+      txHashes.map((h, i) => [h, { finalized: true, outcome: 'success' as const, blockHeight: 101 + i }]),
+    );
 
     const receipt: RunReceipt = {
       schemaVersion: '1.0.0',
@@ -509,10 +678,10 @@ describe('diagnoseRun 3-minute root cause evaluator', () => {
         firstIssuerRefusalAt: '2026-12-06T09:02:05.000Z',
         jwtExpIso: summary.expIso,
         transactions: {
-          cis8Register: makeTxReceipt('CIS8_REGISTER', '11'.repeat(32), 101),
-          cis8004Register: makeTxReceipt('CIS8004_REGISTER', '12'.repeat(32), 102),
-          cis8Revoke: makeTxReceipt('CIS8_REVOKE', '13'.repeat(32), 103),
-          cis8004Revoke: makeTxReceipt('CIS8004_REVOKE', '14'.repeat(32), 104),
+          cis8Register: makeTxReceipt('CIS8_REGISTER', txHashes[0], 101),
+          cis8004Register: makeTxReceipt('CIS8004_REGISTER', txHashes[1], 102),
+          cis8Revoke: makeTxReceipt('CIS8_REVOKE', txHashes[2], 103),
+          cis8004Revoke: makeTxReceipt('CIS8004_REVOKE', txHashes[3], 104),
         },
         probes: {
           preRevokeWhoami: {
@@ -622,10 +791,10 @@ describe('diagnoseRun 3-minute root cause evaluator', () => {
         walletAfterOwnerBSet: OWNER_B,
         custodyEpochTransferBlock: 202,
         transactions: {
-          cis8004Register: makeTxReceipt('CIS8004_REGISTER', '21'.repeat(32), 201),
-          transferAToB: makeTxReceipt('CIS8004_TRANSFER', '22'.repeat(32), 202),
-          setWalletB: makeTxReceipt('CIS8004_SET_WALLET', '23'.repeat(32), 203),
-          x402SponsoredPaymentB: makeTxReceipt('X402_SPONSORED_SETTLEMENT', '24'.repeat(32), 204),
+          cis8004Register: makeTxReceipt('CIS8004_REGISTER', txHashes[4], 201),
+          transferAToB: makeTxReceipt('CIS8004_TRANSFER', txHashes[5], 202),
+          setWalletB: makeTxReceipt('CIS8004_SET_WALLET', txHashes[6], 203),
+          x402SponsoredPaymentB: makeTxReceipt('X402_SPONSORED_SETTLEMENT', txHashes[7], 204),
         },
         invoices: {
           preTransferInvoiceA: {
@@ -701,9 +870,9 @@ describe('diagnoseRun 3-minute root cause evaluator', () => {
               checkedAtBlockHeight: 204,
               sponsorSignAttempted: true,
               submitAttempted: true,
-              txHash: '24'.repeat(32),
-              explorerUrl: `${TESTNET_PROFILE.explorerTxBase}${'24'.repeat(32)}`,
-              ccdscanUrl: `${TESTNET_PROFILE.ccdscanTxBase}${'24'.repeat(32)}`,
+              txHash: txHashes[7],
+              explorerUrl: `${TESTNET_PROFILE.explorerTxBase}${txHashes[7]}`,
+              ccdscanUrl: `${TESTNET_PROFILE.ccdscanTxBase}${txHashes[7]}`,
             },
           },
         },
@@ -715,23 +884,54 @@ describe('diagnoseRun 3-minute root cause evaluator', () => {
       latestFinalizedBlockHeight: 210,
       offboardBadgeStatus: 'Revoked',
       offboardCis8Status: 'Revoked',
+      transferBadgeStatus: 'Active',
       transferBadgeOwner: OWNER_B,
       transferBadgeWallet: OWNER_B,
-      txFinalityByHash: {},
+      txFinalityByHash: allLiveTxs,
     });
     expect(healthy.overallStatus).toBe('HEALTHY_VERIFIED');
     expect(healthy.firstStuckStep).toBeNull();
 
+    // Empty txFinalityByHash MUST FAIL (never fall back to static receipt!)
+    const missingLive = diagnoseRun(receipt, {
+      observedGenesis: TESTNET_PROFILE.genesisHash,
+      latestFinalizedBlockHeight: 210,
+      offboardBadgeStatus: 'Revoked',
+      offboardCis8Status: 'Revoked',
+      transferBadgeStatus: 'Active',
+      transferBadgeOwner: OWNER_B,
+      transferBadgeWallet: OWNER_B,
+      txFinalityByHash: {},
+    });
+    expect(missingLive.overallStatus).toBe('STUCK_OR_MISMATCH');
+
+    // Unknown CIS-8 status (e.g. MCP error) MUST FAIL (never treated as Revoked!)
+    const cis8Outage = diagnoseRun(receipt, {
+      observedGenesis: TESTNET_PROFILE.genesisHash,
+      latestFinalizedBlockHeight: 210,
+      offboardBadgeStatus: 'Revoked',
+      offboardCis8Status: 'unknown',
+      transferBadgeStatus: 'Active',
+      transferBadgeOwner: OWNER_B,
+      transferBadgeWallet: OWNER_B,
+      txFinalityByHash: allLiveTxs,
+    });
+    expect(cis8Outage.overallStatus).toBe('STUCK_OR_MISMATCH');
+    expect(cis8Outage.firstStuckStep).toBe('offboard_dual_layer');
+
+    // Wrong genesis clears lastTrustedBlockHeight
     const wrongGenesis = diagnoseRun(receipt, {
       observedGenesis: MAINNET_PROFILE.genesisHash,
       latestFinalizedBlockHeight: 210,
       offboardBadgeStatus: 'Revoked',
       offboardCis8Status: 'Revoked',
+      transferBadgeStatus: 'Active',
       transferBadgeOwner: OWNER_B,
       transferBadgeWallet: OWNER_B,
-      txFinalityByHash: {},
+      txFinalityByHash: allLiveTxs,
     });
     expect(wrongGenesis.overallStatus).toBe('STUCK_OR_MISMATCH');
     expect(wrongGenesis.firstStuckStep).toBe('network_genesis');
+    expect(wrongGenesis.lastTrustedBlockHeight).toBeNull();
   });
 });

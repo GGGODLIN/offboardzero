@@ -108,8 +108,8 @@ OFFBOARDZERO_ACCOUNTS_PATH=~/.config/offboardzero-testnet/accounts.json npm run 
 ## Path to Production (Concordium Mainnet)
 
 1. **Zero-Code Mainnet Profile Swap**: Switch `TESTNET_PROFILE` → `MAINNET_PROFILE` (`cis8: <10081,0>`, `cis8004: <10082,0>`, `aauthIssuer: https://aauth.agentcards.site`, `genesisHash: 9dd9ca4d...`). Canonical badge IDs (`ccd:<genesisPrefix16>:<index>,<subindex>:<tokenId>`) isolate Testnet and Mainnet state cleanly.
-2. **Production Enforcement Drop-In**: Mount `verifyConcordiumAgentToken()` on protected AAuth resource routes to eliminate the 1-hour stateless JWT ghost window, and wrap `@x402/concordium` facilitator sponsors with `SponsoredSettlementGate` backed by Postgres/Redis advisory locks and AWS KMS / HSM signing.
-3. **Privacy & Compliance Ready**: Receipts store zero raw JWTs, zero RFC 9421 signatures, and zero on-chain memos (`BLOCKED_MEMO_FORBIDDEN`).
+2. **Production Enforcement Drop-In**: **After standard AAuth RFC 9421 + JWT signature/exp verification**, mount `verifyConcordiumAgentToken()` on protected AAuth resource routes to eliminate the 1-hour stateless JWT ghost window, and wrap `@x402/concordium` facilitator sponsors with `SponsoredSettlementGate` backed by Postgres/Redis advisory locks and AWS KMS / HSM signing.
+3. **Enterprise LEI Identity, PLT Stablecoins & Lawful Anonymity Revoker Boundaries**: Upgrade agent owners to verified **LEI corporate identities**, settle post-transfer invoices in **PLT stablecoins (`USDR` / `EURR`)** via `@x402/concordium`, and preserve Concordium's **lawful Anonymity Revoker disclosure boundaries** — receipts store zero raw JWTs, zero RFC 9421 signatures, and zero on-chain PII memos (`BLOCKED_MEMO_FORBIDDEN`).
 
 ---
 

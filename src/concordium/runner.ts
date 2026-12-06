@@ -1,13 +1,14 @@
 import { createPrivateKey, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { AccountAddress, buildBasicAccountSigner } from '@concordium/web-sdk';
 import { CONCORDIUM_TESTNET_CAIP2, toConcordiumFacilitatorSigner } from '@x402/concordium';
 import { ExactConcordiumScheme as ClientExactScheme } from '@x402/concordium/exact/client';
 import { ExactConcordiumScheme as FacilitatorExactScheme } from '@x402/concordium/exact/facilitator';
 import type { PaymentPayload, PaymentRequirements } from '@x402/core/types';
 import {
+  FileGateStateStore,
   SponsoredSettlementGate,
   TESTNET_PROFILE,
   buildCanonicalBadgeId,
@@ -29,10 +30,11 @@ import {
 } from './aauth-client';
 import { AgentRegistryMcpClient } from './mcp-client';
 import {
+  appendOperationLog,
   assertNodeGenesis,
-  createGrpcClient,
   createLiveChainReader,
   executeContractUpdate,
+  getSharedGrpcClient,
   parseRegisteredTokenIdFromEvents,
   waitForTxFinalized,
 } from './network';
@@ -50,14 +52,27 @@ interface LocalAccountsFile {
   };
 }
 
+function validateTestnetAccount(name: string, acc: Partial<LocalTestnetAccount> | undefined): LocalTestnetAccount {
+  if (!acc || typeof acc.address !== 'string' || typeof acc.privateKeyHex !== 'string') {
+    throw new Error(`Disposable testnet account "${name}" is missing address or privateKeyHex.`);
+  }
+  // Validates Concordium Base58Check address format before any signing or broadcast.
+  AccountAddress.fromBase58(acc.address);
+  if (!/^[0-9a-f]{64}$/i.test(acc.privateKeyHex)) {
+    throw new Error(`Disposable testnet account "${name}" privateKeyHex must be a 64-char hex Ed25519 key.`);
+  }
+  return { address: acc.address, privateKeyHex: acc.privateKeyHex };
+}
+
 function loadDisposableTestnetAccounts(): LocalAccountsFile['accounts'] {
   const customPath = process.env.OFFBOARDZERO_ACCOUNTS_PATH;
   const filePath = customPath ?? join(homedir(), '.config', 'offboardzero-testnet', 'accounts.json');
-  const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as LocalAccountsFile;
-  if (!parsed.accounts?.ownerA?.privateKeyHex || !parsed.accounts?.ownerB?.privateKeyHex || !parsed.accounts?.sponsor?.privateKeyHex) {
-    throw new Error('Disposable testnet accounts file is missing ownerA, ownerB, or sponsor keys.');
-  }
-  return parsed.accounts;
+  const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Partial<LocalAccountsFile>;
+  return {
+    ownerA: validateTestnetAccount('ownerA', parsed.accounts?.ownerA),
+    ownerB: validateTestnetAccount('ownerB', parsed.accounts?.ownerB),
+    sponsor: validateTestnetAccount('sponsor', parsed.accounts?.sponsor),
+  };
 }
 
 function signRawEd25519Hex(privKeyHex: string, msg: Buffer): string {
@@ -75,10 +90,14 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
   const runId = `offboardzero-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}-${randomUUID().slice(0, 6)}`;
   const { ownerA, ownerB, sponsor } = loadDisposableTestnetAccounts();
 
-  const grpc = createGrpcClient(profile);
+  const stateDir = process.env.OFFBOARDZERO_STATE_DIR ?? resolve(process.cwd(), '.scratch', 'offboardzero', 'state');
+  const gateStatePath = join(stateDir, `${runId}-gate-state.json`);
+  const operationLogPath = join(stateDir, `${runId}-oplog.jsonl`);
+
+  const grpc = getSharedGrpcClient(profile);
   const mcp = new AgentRegistryMcpClient(profile);
   const chainReader = createLiveChainReader(grpc, mcp);
-  const gate = new SponsoredSettlementGate(profile, runId);
+  const gate = new SponsoredSettlementGate(profile, runId, new FileGateStateStore(gateStatePath));
 
   console.log(`[OffboardZero] Starting live Concordium Testnet run ${runId}`);
   const net = await assertNodeGenesis(grpc, profile);
@@ -100,7 +119,11 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
 
   // 1. Register CIS-8 external key binding
   const cis8CanonBytes = await mcp.buildCis8CanonicalBytes(ownerA.address, externalKey);
-  const cis8SigHex = sign(null, cis8CanonBytes, createPrivateKey({ key: privJwk as unknown as Record<string, unknown>, format: 'jwk' })).toString('hex');
+  const cis8SigHex = sign(
+    null,
+    cis8CanonBytes,
+    createPrivateKey({ key: privJwk as unknown as Record<string, unknown>, format: 'jwk' }),
+  ).toString('hex');
   const cis8RegCall = await mcp.buildCis8Register(ownerA.address, externalKey, cis8SigHex);
   const { receipt: cis8RegisterTx } = await executeContractUpdate({
     client: grpc,
@@ -109,7 +132,10 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
     step: 'CIS8_REGISTER',
     senderAddress: ownerA.address,
     senderPrivateKeyHex: ownerA.privateKeyHex,
+    expectedContract: profile.cis8,
+    expectedReceiveName: 'CIS-8.registerExternalKey',
     call: cis8RegCall,
+    operationLogPath,
     verifyReadback: async () => {
       const binding = await mcp.getCis8Binding(externalKey);
       if (!binding || binding.status !== 'Active') {
@@ -135,15 +161,21 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
     step: 'CIS8004_REGISTER',
     senderAddress: ownerA.address,
     senderPrivateKeyHex: ownerA.privateKeyHex,
+    expectedContract: profile.cis8004,
+    expectedReceiveName: 'CIS-8004.register',
     call: regAgentCall,
+    operationLogPath,
     verifyReadback: async (fin) => {
       const byExt = await mcp.getAgentByExternalReference(externalKey);
       const parsedId = byExt?.tokenId ?? parseRegisteredTokenIdFromEvents(fin.rawEventsHex);
       if (!parsedId) throw new Error('Could not resolve minted CIS-8004 tokenId.');
       offboardTokenId = parsedId;
       const agent = byExt ?? (await mcp.getAgent(parsedId));
-      offboardTokenAddress = agent?.tokenAddress ?? '';
-      return `CIS-8004 Badge #${offboardTokenId} Active (owner=${agent?.ownerAccount.slice(0, 10)}...)`;
+      if (!agent || agent.status !== 'Active') {
+        throw new Error(`CIS-8004 badge #${parsedId} not Active on readback.`);
+      }
+      offboardTokenAddress = agent.tokenAddress;
+      return `CIS-8004 Badge #${offboardTokenId} Active (owner=${agent.ownerAccount.slice(0, 10)}...)`;
     },
   });
   const offboardCanonicalId = buildCanonicalBadgeId(profile.genesisHash, profile.cis8004, offboardTokenId);
@@ -157,7 +189,7 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
     noncePrefix: 'offboardzero-enroll',
   });
   if (enroll.httpStatus !== 200 || !enroll.jwt || !enroll.summary) {
-    throw new Error(`Pre-revoke AAuth enrollment failed: HTTP ${enroll.httpStatus} (${enroll.upstreamReason})`);
+    throw new Error(`Pre-revoke AAuth enrollment failed: HTTP ${String(enroll.httpStatus)} (${enroll.upstreamReason})`);
   }
   const liveJwt = enroll.jwt;
   const jwtSummary = enroll.summary;
@@ -176,14 +208,14 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
     phase: 'pre_revoke',
     reader: chainReader,
   });
-  console.log(`[A.3] Pre-revoke baselines: whoami=${preRevokeWhoami.httpStatus}, directChain=${preRevokeChainVerify.verdict}`);
+  console.log(`[A.3] Pre-revoke baselines: whoami=${String(preRevokeWhoami.httpStatus)}, directChain=${preRevokeChainVerify.verdict}`);
 
   // 4. Crash-resumable Offboarding State Machine: Local Freeze -> CIS-8 Revoke -> CIS-8004 Revoke
   const stepFreeze = planOffboardNextStep(
     {
       canonicalBadgeId: offboardCanonicalId,
       freezeMode: gate.getLifecycleEntry(offboardCanonicalId)?.freezeMode ?? 'ACTIVE',
-      inFlightInvoiceCount: 0,
+      inFlightInvoiceCount: gate.countInFlightForBadge(offboardCanonicalId),
       cis8RevokeTx: null,
       cis8004RevokeTx: null,
     },
@@ -193,7 +225,7 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
   if (stepFreeze.action !== 'FREEZE_LOCAL') {
     throw new Error(`Expected FREEZE_LOCAL, got ${stepFreeze.action}`);
   }
-  await gate.setFreezeMode(offboardCanonicalId, offboardTokenId, 'FROZEN_OFFBOARDING', 'Emergency offboarding initiated');
+  await gate.setFreezeMode(offboardTokenId, 'FROZEN_OFFBOARDING', 'Emergency offboarding initiated');
 
   // Prove x402 sponsor gate blocks payment immediately upon local freeze (zero gas / zero sponsor sign)
   const blockedInvoice: InvoiceSnapshot = {
@@ -209,25 +241,32 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
     custodyEpochTransferBlock: null,
     acceptedAtBlockHeight: cis8004RegisterTx.blockHeight,
     acceptedAt: new Date().toISOString(),
+    status: 'open',
+    settlementAttempt: 0,
   };
   const sponsorBlockReceipt = await gate.settleInvoice(
     {
       invoice: blockedInvoice,
-      hasMemo: false,
+      payloadCheck: {
+        asset: 'CCD',
+        amountMicroCcd: blockedInvoice.amountMicroCcd,
+        payTo: blockedInvoice.payTo,
+        hasMemo: false,
+      },
       executeSponsoredSettlement: async () => {
         throw new Error('Sponsor must never execute for frozen/revoked badge!');
       },
     },
     chainReader,
   );
-  console.log(`[A.4] Sponsor gate check: ${sponsorBlockReceipt.decision} (sponsorSignAttempted=${sponsorBlockReceipt.sponsorSignAttempted})`);
+  console.log(`[A.4] Sponsor gate check: ${sponsorBlockReceipt.decision} (sponsorSignAttempted=${String(sponsorBlockReceipt.sponsorSignAttempted)})`);
 
   // Step 4b: CIS-8 Revoke FIRST
   const stepCis8 = planOffboardNextStep(
     {
       canonicalBadgeId: offboardCanonicalId,
-      freezeMode: 'FROZEN_OFFBOARDING',
-      inFlightInvoiceCount: 0,
+      freezeMode: gate.getLifecycleEntry(offboardCanonicalId)?.freezeMode ?? 'ACTIVE',
+      inFlightInvoiceCount: gate.countInFlightForBadge(offboardCanonicalId),
       cis8RevokeTx: null,
       cis8004RevokeTx: null,
     },
@@ -245,7 +284,10 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
     step: 'CIS8_REVOKE',
     senderAddress: ownerA.address,
     senderPrivateKeyHex: ownerA.privateKeyHex,
+    expectedContract: profile.cis8,
+    expectedReceiveName: 'CIS-8.revoke',
     call: cis8RevCall,
+    operationLogPath,
     verifyReadback: async () => {
       const binding = await mcp.getCis8Binding(externalKey);
       if (binding && binding.status === 'Active') {
@@ -260,8 +302,8 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
   const stepCis8004 = planOffboardNextStep(
     {
       canonicalBadgeId: offboardCanonicalId,
-      freezeMode: 'FROZEN_OFFBOARDING',
-      inFlightInvoiceCount: 0,
+      freezeMode: gate.getLifecycleEntry(offboardCanonicalId)?.freezeMode ?? 'ACTIVE',
+      inFlightInvoiceCount: gate.countInFlightForBadge(offboardCanonicalId),
       cis8RevokeTx,
       cis8004RevokeTx: null,
     },
@@ -283,7 +325,10 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
     step: 'CIS8004_REVOKE',
     senderAddress: ownerA.address,
     senderPrivateKeyHex: ownerA.privateKeyHex,
+    expectedContract: profile.cis8004,
+    expectedReceiveName: 'CIS-8004.revoke',
     call: cis8004RevCall,
+    operationLogPath,
     verifyReadback: async () => {
       const agent = await mcp.getAgent(offboardTokenId);
       if (!agent || agent.status !== 'Revoked') {
@@ -292,7 +337,7 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
       return `CIS-8004 Badge #${offboardTokenId} confirmed Revoked on-chain.`;
     },
   });
-  await gate.setFreezeMode(offboardCanonicalId, offboardTokenId, 'REVOKED_PERMANENT', 'Both CIS-8 and CIS-8004 finalized Revoked');
+  await gate.setFreezeMode(offboardTokenId, 'REVOKED_PERMANENT', 'Both CIS-8 and CIS-8004 finalized Revoked');
   const revokedFinalizedAt = new Date().toISOString();
   const revokedFinalizedAtMs = Date.now();
   console.log(`[A.6] CIS-8004 Revoke finalized: ${cis8004RevokeTx.txHash} (block #${cis8004RevokeTx.blockHeight})`);
@@ -312,12 +357,11 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
     reader: chainReader,
   });
   console.log(
-    `[A.7] Immediate post-revoke contrast: whoami HTTP ${postRevokeSameJwtWhoami.httpStatus} vs directChain ${postRevokeDirectChainVerify.verdict} (${postRevokeDirectChainVerify.upstreamReason})`,
+    `[A.7] Immediate post-revoke contrast: whoami HTTP ${String(postRevokeSameJwtWhoami.httpStatus)} vs directChain ${postRevokeDirectChainVerify.verdict} (${postRevokeDirectChainVerify.upstreamReason})`,
   );
 
   // =========================================================================
   // SCENARIO B: Ownership Transfer A -> B + Pre/Post Invoice Split + Real x402 V1 Sponsored Settlement
-  // (Runs right now while the 60s AAuth provider cache timer for Scenario A ticks down in parallel!)
   // =========================================================================
   console.log('\n=== SCENARIO B: Ownership Transfer A -> B & Payable Invoice Split ===');
   const regTransferCall = await mcp.buildRegisterAgent(
@@ -334,14 +378,20 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
     step: 'CIS8004_REGISTER',
     senderAddress: ownerA.address,
     senderPrivateKeyHex: ownerA.privateKeyHex,
+    expectedContract: profile.cis8004,
+    expectedReceiveName: 'CIS-8004.register',
     call: regTransferCall,
+    operationLogPath,
     verifyReadback: async (fin) => {
       const parsedId = parseRegisteredTokenIdFromEvents(fin.rawEventsHex);
       if (!parsedId) throw new Error('Could not parse minted transfer badge tokenId from finalized events.');
       transferTokenId = parsedId;
       const agent = await mcp.getAgent(parsedId);
-      transferTokenAddress = agent?.tokenAddress ?? '';
-      walletBeforeTransfer = agent?.agentWallet ?? ownerA.address;
+      if (!agent || agent.status !== 'Active') {
+        throw new Error(`Transfer badge #${parsedId} not Active on readback.`);
+      }
+      transferTokenAddress = agent.tokenAddress;
+      walletBeforeTransfer = agent.agentWallet ?? ownerA.address;
       return `Transfer Badge #${transferTokenId} Active (owner=${ownerA.address.slice(0, 10)}..., wallet=${walletBeforeTransfer.slice(0, 10)}...)`;
     },
   });
@@ -362,17 +412,19 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
     custodyEpochTransferBlock: null,
     acceptedAtBlockHeight: transferRegisterTx.blockHeight,
     acceptedAt: new Date().toISOString(),
+    status: 'open',
+    settlementAttempt: 0,
   };
 
   // Start Transfer State Machine: Freeze hold -> CIS-8004 transfer A -> B -> Owner B setAgentWallet
-  await gate.setFreezeMode(transferCanonicalId, transferTokenId, 'FROZEN_TRANSFERRING', 'Ownership handover A -> B in progress');
+  await gate.setFreezeMode(transferTokenId, 'FROZEN_TRANSFERRING', 'Ownership handover A -> B in progress');
   const stepXfer = planTransferNextStep(
     {
       canonicalBadgeId: transferCanonicalId,
       fromOwner: ownerA.address,
       toOwner: ownerB.address,
-      freezeMode: 'FROZEN_TRANSFERRING',
-      inFlightInvoiceCount: 0,
+      freezeMode: gate.getLifecycleEntry(transferCanonicalId)?.freezeMode ?? 'ACTIVE',
+      inFlightInvoiceCount: gate.countInFlightForBadge(transferCanonicalId),
       transferTx: null,
       setWalletTx: null,
     },
@@ -395,19 +447,25 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
     step: 'CIS8004_TRANSFER',
     senderAddress: ownerA.address,
     senderPrivateKeyHex: ownerA.privateKeyHex,
+    expectedContract: profile.cis8004,
+    expectedReceiveName: 'CIS-8004.transfer',
     call: {
       contractIndex: profile.cis8004.index,
       contractSubindex: profile.cis8004.subindex,
       receiveName: 'CIS-8004.transfer',
       parameterHex: transferParamHex,
     },
+    operationLogPath,
     verifyReadback: async () => {
       const after = await mcp.getAgent(transferTokenId);
-      if (!after || after.ownerAccount !== ownerB.address) {
-        throw new Error(`Transfer readback mismatch: owner=${after?.ownerAccount ?? 'null'}`);
+      if (!after || after.status !== 'Active' || after.ownerAccount !== ownerB.address) {
+        throw new Error(`Transfer readback mismatch: status=${after?.status ?? 'null'}, owner=${after?.ownerAccount ?? 'null'}`);
+      }
+      if (after.agentWallet !== null) {
+        throw new Error(`Expected CIS-8004.transfer to clear agentWallet to null, observed ${after.agentWallet}`);
       }
       walletImmediatelyAfterTransfer = after.agentWallet;
-      return `Owner is now ${ownerB.address.slice(0, 10)}..., status=${after.status}, agentWallet cleared to ${String(after.agentWallet)}.`;
+      return `Owner is now ${ownerB.address.slice(0, 10)}..., status=${after.status}, agentWallet cleared to null.`;
     },
   });
   console.log(
@@ -427,11 +485,14 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
     step: 'CIS8004_SET_WALLET',
     senderAddress: ownerB.address,
     senderPrivateKeyHex: ownerB.privateKeyHex,
+    expectedContract: profile.cis8004,
+    expectedReceiveName: 'CIS-8004.setAgentWallet',
     call: setWalletCall,
+    operationLogPath,
     verifyReadback: async () => {
       const after = await mcp.getAgent(transferTokenId);
-      if (!after || after.agentWallet !== ownerB.address) {
-        throw new Error(`setAgentWallet readback failed: wallet=${after?.agentWallet ?? 'null'}`);
+      if (!after || after.status !== 'Active' || after.agentWallet !== ownerB.address) {
+        throw new Error(`setAgentWallet readback failed: status=${after?.status ?? 'null'}, wallet=${after?.agentWallet ?? 'null'}`);
       }
       walletAfterOwnerBSet = after.agentWallet;
       return `Owner B agentWallet verified on-chain (${ownerB.address.slice(0, 10)}...).`;
@@ -440,16 +501,24 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
   console.log(`[B.3] Owner B setAgentWallet finalized: ${setWalletBTx.txHash} (block #${setWalletBTx.blockHeight})`);
 
   const agentPostTransfer = await mcp.getAgent(transferTokenId);
-  const custodyEpochTransferBlock = agentPostTransfer?.lastTransferBlockHeight ?? transferAToBTx.blockHeight;
+  const custodyEpochTransferBlock =
+    agentPostTransfer?.custodyEpoch.state === 'transferred'
+      ? agentPostTransfer.custodyEpoch.lastTransferBlockHeight
+      : transferAToBTx.blockHeight;
 
   // Lift transfer hold now that ownership + new wallet are finalized on-chain
-  await gate.setFreezeMode(transferCanonicalId, transferTokenId, 'ACTIVE', 'Ownership handover finalized and verified');
+  await gate.setFreezeMode(transferTokenId, 'ACTIVE', 'Ownership handover finalized and verified');
 
   // Attempt to settle PRE-TRANSFER Invoice A -> MUST HALT_OWNER_CHANGED with ZERO sponsor signing!
   const invoiceADecision = await gate.settleInvoice(
     {
       invoice: preTransferInvoiceA,
-      hasMemo: false,
+      payloadCheck: {
+        asset: 'CCD',
+        amountMicroCcd: preTransferInvoiceA.amountMicroCcd,
+        payTo: preTransferInvoiceA.payTo,
+        hasMemo: false,
+      },
       executeSponsoredSettlement: async () => {
         throw new Error('Pre-transfer Invoice A must NEVER settle after ownership changed A -> B!');
       },
@@ -459,7 +528,8 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
   if (invoiceADecision.decision !== 'HALTED_OWNER_CHANGED') {
     throw new Error(`Expected Invoice A HALTED_OWNER_CHANGED, got ${invoiceADecision.decision}`);
   }
-  console.log(`[B.4] Pre-Transfer Invoice A: ${invoiceADecision.decision} (sponsorSignAttempted=${invoiceADecision.sponsorSignAttempted})`);
+  preTransferInvoiceA.status = 'halted';
+  console.log(`[B.4] Pre-Transfer Invoice A: ${invoiceADecision.decision} (sponsorSignAttempted=${String(invoiceADecision.sponsorSignAttempted)})`);
 
   // Create POST-TRANSFER Invoice B (accepted under Owner B in the new custody epoch) -> Settle via REAL @x402/concordium V1 Sponsored Tx!
   const postTransferInvoiceB: InvoiceSnapshot = {
@@ -475,13 +545,21 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
     custodyEpochTransferBlock,
     acceptedAtBlockHeight: setWalletBTx.blockHeight,
     acceptedAt: new Date().toISOString(),
+    status: 'open',
+    settlementAttempt: 1,
   };
 
   let x402TxReceipt: TxReceipt | null = null;
   const invoiceBDecision = await gate.settleInvoice(
     {
       invoice: postTransferInvoiceB,
-      hasMemo: false,
+      payloadCheck: {
+        asset: 'CCD',
+        amountMicroCcd: postTransferInvoiceB.amountMicroCcd,
+        payTo: postTransferInvoiceB.payTo,
+        hasMemo: false,
+        expiryIso: new Date(Date.now() + 60_000).toISOString(),
+      },
       executeSponsoredSettlement: async () => {
         const x402Client = new ClientExactScheme(
           { accountAddress: AccountAddress.fromBase58(ownerA.address), signer: buildBasicAccountSigner(ownerA.privateKeyHex) },
@@ -516,23 +594,69 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
 
         const verifyRes = await facilitator.verify(fullPayload, requirements);
         if (!verifyRes.isValid) {
-          return { success: false, txHash: null, blockHeight: null, errorReason: verifyRes.invalidReason ?? 'x402_verify_failed' };
+          return {
+            success: false,
+            txHash: null,
+            blockHeight: null,
+            preSubmitRejected: true,
+            errorReason: verifyRes.invalidReason ?? 'x402_verify_failed',
+          };
         }
 
         const submittedAt = new Date().toISOString();
+        appendOperationLog(operationLogPath, {
+          phase: 'x402_pre_settle',
+          runId,
+          invoiceId: postTransferInvoiceB.invoiceId,
+          payTo: postTransferInvoiceB.payTo,
+          amountMicroCcd: postTransferInvoiceB.amountMicroCcd,
+          sponsor: sponsor.address,
+        });
+
         const settleRes = await facilitator.settle(fullPayload, requirements);
         if (!settleRes.success || !settleRes.transaction) {
+          // Treat any settle() failure as uncertain broadcast -> stays PENDING_RECONCILE (never auto-releases!).
           return {
             success: false,
             txHash: settleRes.transaction || null,
             blockHeight: null,
-            timedOutAfterBroadcast: Boolean(settleRes.transaction),
-            errorReason: settleRes.errorReason ?? 'x402_settle_failed',
+            timedOutAfterBroadcast: true,
+            errorReason: settleRes.errorReason ?? 'x402_settle_uncertain',
           };
         }
 
-        const fin = await waitForTxFinalized(grpc, settleRes.transaction, 60_000);
-        const urls = buildExplorerUrls(profile, settleRes.transaction);
+        const txHash = settleRes.transaction;
+        appendOperationLog(operationLogPath, {
+          phase: 'x402_settle_returned',
+          runId,
+          invoiceId: postTransferInvoiceB.invoiceId,
+          txHash,
+        });
+
+        let fin;
+        try {
+          fin = await waitForTxFinalized(grpc, txHash, 60_000);
+        } catch (err) {
+          return {
+            success: false,
+            txHash,
+            blockHeight: null,
+            timedOutAfterBroadcast: true,
+            errorReason: err instanceof Error ? err.message : 'post_settle_finality_lookup_failed',
+          };
+        }
+
+        if (!fin.finalized || fin.outcome !== 'success') {
+          return {
+            success: false,
+            txHash,
+            blockHeight: fin.blockHeight,
+            timedOutAfterBroadcast: !fin.finalized,
+            errorReason: fin.rejectReason ?? `finalized_outcome_${fin.outcome}`,
+          };
+        }
+
+        const urls = buildExplorerUrls(profile, txHash);
         x402TxReceipt = {
           runId,
           step: 'X402_SPONSORED_SETTLEMENT',
@@ -541,21 +665,21 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
           rpcEndpoint: `${profile.grpcHost}:${profile.grpcPort}`,
           sender: ownerA.address,
           sponsor: sponsor.address,
-          txHash: settleRes.transaction,
+          txHash,
           submittedAt,
-          chainStatus: fin.finalized ? 'finalized' : 'timeout_unknown',
-          executionOutcome: fin.outcome,
-          rejectReason: fin.rejectReason,
+          chainStatus: 'finalized',
+          executionOutcome: 'success',
+          rejectReason: null,
           blockHash: fin.blockHash,
           blockHeight: fin.blockHeight,
           observedAt: new Date().toISOString(),
           explorerUrl: urls.explorerUrl,
           ccdscanUrl: urls.ccdscanUrl,
-          readbackConfirmed: fin.finalized && fin.outcome === 'success',
+          readbackConfirmed: true,
           readbackDetail: `Sponsored V1 CCD transfer (${postTransferInvoiceB.amountMicroCcd} microCCD -> ${ownerB.address.slice(0, 10)}..., feePayer=${sponsor.address.slice(0, 10)}...)`,
         };
 
-        return { success: true, txHash: settleRes.transaction, blockHeight: fin.blockHeight };
+        return { success: true, txHash, blockHeight: fin.blockHeight };
       },
     },
     chainReader,
@@ -564,6 +688,7 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
   if (invoiceBDecision.decision !== 'SETTLED_FINALIZED' || !x402TxReceipt) {
     throw new Error(`Expected Invoice B SETTLED_FINALIZED, got ${invoiceBDecision.decision}: ${invoiceBDecision.explanation}`);
   }
+  postTransferInvoiceB.status = 'settled';
   console.log(`[B.5] Post-Transfer Invoice B: ${invoiceBDecision.decision} (x402 tx=${invoiceBDecision.txHash})`);
 
   // =========================================================================
@@ -579,7 +704,7 @@ export async function runFullTestnetDemo(outputReceiptPath: string): Promise<Run
     waitMsAfterRevoke: 64_000,
   });
   console.log(
-    `[A.8] Post-cache AAuth re-enroll probe: HTTP ${postCacheReenroll.httpStatus} (${postCacheReenroll.upstreamReason}, verdict=${postCacheReenroll.verdict})`,
+    `[A.8] Post-cache AAuth re-enroll probe: HTTP ${String(postCacheReenroll.httpStatus)} (${postCacheReenroll.upstreamReason}, verdict=${postCacheReenroll.verdict})`,
   );
 
   const receipt: RunReceipt = {

@@ -1,25 +1,30 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import type { RunReceipt } from '../core';
 import { verifyRunLiveOnConcordium } from '../concordium/live-verify';
 import { runFullTestnetDemo } from '../concordium/runner';
+import { loadRunReceiptSync } from '../lib/receipt-loader';
 
 const DEFAULT_RECEIPT_PATH = resolve(process.cwd(), 'data', 'testnet-run-receipt.json');
 
-function loadReceipt(pathArg?: string): RunReceipt {
-  const filePath = pathArg ? resolve(process.cwd(), pathArg) : DEFAULT_RECEIPT_PATH;
-  return JSON.parse(readFileSync(filePath, 'utf8')) as RunReceipt;
+function readFlagValue(args: string[], flag: string): string | undefined {
+  const idx = args.indexOf(flag);
+  if (idx < 0) return undefined;
+  const val = args[idx + 1];
+  if (!val || val.startsWith('--')) {
+    throw new Error(`Flag ${flag} requires a value.`);
+  }
+  return val;
 }
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const cmd = args[0] ?? 'help';
   const jsonFlag = args.includes('--json');
-  const receiptIdx = args.indexOf('--receipt');
-  const receiptPath = receiptIdx >= 0 ? args[receiptIdx + 1] : undefined;
+  const receiptArg = readFlagValue(args, '--receipt');
+  const runIdArg = readFlagValue(args, '--run');
 
   if (cmd === 'run-testnet-demo') {
-    const receipt = await runFullTestnetDemo(receiptPath ? resolve(process.cwd(), receiptPath) : DEFAULT_RECEIPT_PATH);
+    const outPath = receiptArg ? resolve(process.cwd(), receiptArg) : DEFAULT_RECEIPT_PATH;
+    const receipt = await runFullTestnetDemo(outPath);
     console.log(
       JSON.stringify(
         {
@@ -42,7 +47,12 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'diagnose' || cmd === 'verify-live') {
-    const receipt = loadReceipt(receiptPath);
+    const receiptPath = receiptArg ? resolve(process.cwd(), receiptArg) : DEFAULT_RECEIPT_PATH;
+    const receipt = loadRunReceiptSync(receiptPath);
+    if (runIdArg && receipt.runId !== runIdArg) {
+      throw new Error(`Requested run "${runIdArg}" not found in receipt (loaded runId="${receipt.runId}").`);
+    }
+
     const live = await verifyRunLiveOnConcordium(receipt);
     if (jsonFlag) {
       console.log(JSON.stringify(cmd === 'diagnose' ? live.diagnostic : live, null, 2));
@@ -64,7 +74,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  console.log('Usage: tsx src/cli/index.ts <run-testnet-demo | diagnose | verify-live> [--receipt <path>] [--json]');
+  console.log('Usage: tsx src/cli/index.ts <run-testnet-demo | diagnose | verify-live> [--receipt <path>] [--run <run_id>] [--json]');
 }
 
 main().catch((err) => {

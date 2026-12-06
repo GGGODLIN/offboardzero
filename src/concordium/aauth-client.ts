@@ -25,18 +25,70 @@ interface EnrollResponseBody {
   reason?: string;
 }
 
+const KNOWN_ISSUER_REFUSAL_REASONS = new Set([
+  'no_badge',
+  'cis8_revoked',
+  'badge_revoked',
+  'badge_not_active',
+  'owner_mismatch',
+  'hint_mismatch',
+  'key_not_bound',
+  'key_revoked',
+  'forbidden',
+]);
+
 /**
- * Enrolls an Ed25519 agent key at the official Concordium AAuth provider (draft -11) using
- * RFC 9421 HTTP Message Signatures (`hwk`) and returns the live JWT (held strictly in memory)
- * plus its redacted summary.
+ * Sanitizes upstream error codes to a tight allowlist/slug so unexpected upstream text
+ * can never inject secrets or untrusted prose into persisted public receipts.
  */
+export function sanitizeUpstreamReason(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim().toLowerCase();
+  if (/^[a-z0-9_:-]{1,48}$/.test(trimmed)) {
+    return trimmed;
+  }
+  return fallback;
+}
+
+export function parseRetryAfterSeconds(headerValue: string | null): number | null {
+  if (!headerValue) return null;
+  const trimmed = headerValue.trim();
+  if (/^\d+$/.test(trimmed)) {
+    return Math.min(Number(trimmed), 60);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isNaN(dateMs)) {
+    const deltaSec = Math.ceil((dateMs - Date.now()) / 1000);
+    return Math.max(1, Math.min(deltaSec, 60));
+  }
+  return null;
+}
+
+/**
+ * Classifies AAuth re-enrollment HTTP outcomes strictly:
+ * - Only HTTP 403 with a known business refusal reason counts as `refused`.
+ * - HTTP 429 counts as `rate_limited`.
+ * - 5xx, network errors, or unrecognized 4xx count as `not_confirmed` (never fake revocation proof).
+ */
+export function classifyReenrollOutcome(
+  httpStatus: number | null,
+  reason: string | null,
+): 'accepted' | 'refused' | 'rate_limited' | 'not_confirmed' {
+  if (httpStatus === 200) return 'accepted';
+  if (httpStatus === 429) return 'rate_limited';
+  if (httpStatus === 403 && reason !== null && KNOWN_ISSUER_REFUSAL_REASONS.has(reason)) {
+    return 'refused';
+  }
+  return 'not_confirmed';
+}
+
 export async function enrollAauthAgent(opts: {
   profile: NetworkProfile;
   privJwk: Ed25519JwkPrivate;
   tokenId: string;
   noncePrefix: string;
 }): Promise<{
-  httpStatus: number;
+  httpStatus: number | null;
   jwt: string | null;
   summary: RedactedJwtSummary | null;
   upstreamReason: string | null;
@@ -48,17 +100,29 @@ export async function enrollAauthAgent(opts: {
     { signBody: true },
   );
 
-  const res = await enrolFetch(`${profile.aauthIssuer}/.well-known/aauth/enroll`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      nonce: `${noncePrefix}-${Date.now()}`,
-      hint: { badge: tokenId, namespace: 'aauth:agent' },
-    }),
-  });
+  let res: Response;
+  try {
+    res = await enrolFetch(`${profile.aauthIssuer}/.well-known/aauth/enroll`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        nonce: `${noncePrefix}-${Date.now()}`,
+        hint: { badge: tokenId, namespace: 'aauth:agent' },
+      }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch {
+    return {
+      httpStatus: null,
+      jwt: null,
+      summary: null,
+      upstreamReason: 'network_error',
+      retryAfterSeconds: null,
+    };
+  }
 
-  const retryAfterRaw = res.headers.get('retry-after');
-  const retryAfterSeconds = retryAfterRaw && /^\d+$/.test(retryAfterRaw) ? Number(retryAfterRaw) : null;
+  const retryAfterSeconds = parseRetryAfterSeconds(res.headers.get('retry-after'));
 
   let body: EnrollResponseBody = {};
   try {
@@ -77,19 +141,19 @@ export async function enrollAauthAgent(opts: {
     };
   }
 
-  const reason = body.reason ?? body.error ?? body.error_description ?? `http_${res.status}`;
+  const sanitizedReason = sanitizeUpstreamReason(body.reason ?? body.error, `http_${res.status}`);
   return {
     httpStatus: res.status,
     jwt: null,
     summary: null,
-    upstreamReason: reason,
+    upstreamReason: sanitizedReason,
     retryAfterSeconds,
   };
 }
 
 /**
  * Probe 1: Sends the exact pre-revoke JWT (signed via RFC 9421 `sig=jwt`) to the unmodified
- * AAuth resource (`whoami.aauth.dev`) to prove stateless JWT acceptance before and after revoke.
+ * AAuth resource (`whoami.aauth.dev`) with `redirect: 'error'` and explicit deadline.
  */
 export async function runSameJwtWhoamiProbe(opts: {
   profile: NetworkProfile;
@@ -107,9 +171,33 @@ export async function runSameJwtWhoamiProbe(opts: {
     signatureKey: { type: 'jwt', jwt },
   }));
 
-  const res = await callFetch(profile.whoamiUrl, { method: 'GET' });
+  let res: Response;
+  try {
+    res = await callFetch(profile.whoamiUrl, {
+      method: 'GET',
+      redirect: 'error',
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch {
+    return {
+      probe: 'same_jwt_whoami',
+      phase,
+      target: profile.whoamiUrl,
+      requestAt,
+      httpStatus: null,
+      upstreamReason: 'network_error',
+      verdict: 'not_confirmed',
+      jwtSummary,
+      observedBlockHash: null,
+      observedBlockHeight,
+      cacheTtlKnownSeconds: null,
+      note: `Network error or rejected redirect when probing ${profile.whoamiUrl}.`,
+    };
+  }
+
   const text = await res.text();
   const accepted = res.status >= 200 && res.status < 300;
+  const verdict = accepted ? 'accepted' : res.status === 429 ? 'rate_limited' : res.status >= 500 ? 'not_confirmed' : 'refused';
 
   return {
     probe: 'same_jwt_whoami',
@@ -122,7 +210,7 @@ export async function runSameJwtWhoamiProbe(opts: {
         ? 'stateless_jwt_still_accepted_until_exp'
         : 'active_jwt_accepted'
       : `http_${res.status}`,
-    verdict: accepted ? 'accepted' : 'refused',
+    verdict,
     jwtSummary,
     observedBlockHash: null,
     observedBlockHeight,
@@ -181,9 +269,9 @@ export async function runDirectChainVerifyProbe(opts: {
 }
 
 /**
- * Probe 3: Waits past the upstream Concordium AAuth provider's documented 60-second chain lookup
- * cache, then performs a single throttled fresh re-enrollment (honoring Retry-After on 429) to
- * prove issuer-level refusal (403 no_badge / cis8_revoked).
+ * Probe 3: Waits past the upstream Concordium AAuth provider's documented 60-second lookup cache,
+ * then performs throttled fresh re-enrollment honoring `Retry-After` on HTTP 429.
+ * Only HTTP 403 with a known business refusal code counts as `verdict: 'refused'`.
  */
 export async function runPostCacheReenrollProbe(opts: {
   profile: NetworkProfile;
@@ -211,7 +299,6 @@ export async function runPostCacheReenrollProbe(opts: {
     await new Promise((r) => setTimeout(r, remaining));
   }
 
-  // Up to 3 throttled attempts (respecting Retry-After) if provider cache takes an extra few seconds
   let lastResult = await enrollAauthAgent({
     profile,
     privJwk,
@@ -220,9 +307,12 @@ export async function runPostCacheReenrollProbe(opts: {
   });
   let requestAt = new Date().toISOString();
 
-  for (let attempt = 2; attempt <= 3 && lastResult.httpStatus === 200; attempt += 1) {
+  // Retry cleanly on warm cache (HTTP 200) or rate-limit (HTTP 429) while honoring Retry-After.
+  for (let attempt = 2; attempt <= 3 && (lastResult.httpStatus === 200 || lastResult.httpStatus === 429); attempt += 1) {
     const backoff = Math.max((lastResult.retryAfterSeconds ?? 10) * 1000, 10_000);
-    console.log(`[AAuth Probe 3] Issuer cache still warm (HTTP 200); waiting ${backoff / 1000}s before attempt ${attempt}...`);
+    console.log(
+      `[AAuth Probe 3] Upstream returned HTTP ${lastResult.httpStatus}; honoring backoff (${backoff / 1000}s) before attempt ${attempt}...`,
+    );
     await new Promise((r) => setTimeout(r, backoff));
     requestAt = new Date().toISOString();
     lastResult = await enrollAauthAgent({
@@ -234,12 +324,7 @@ export async function runPostCacheReenrollProbe(opts: {
   }
 
   const net = await reader.getObservedNetwork().catch(() => ({ finalizedBlockHeight: null }));
-  const verdict =
-    lastResult.httpStatus === 429
-      ? 'rate_limited'
-      : lastResult.httpStatus >= 400
-        ? 'refused'
-        : 'accepted';
+  const verdict = classifyReenrollOutcome(lastResult.httpStatus, lastResult.upstreamReason);
 
   return {
     probe: 'fresh_reenroll_post_cache',
@@ -258,6 +343,8 @@ export async function runPostCacheReenrollProbe(opts: {
         ? `After the documented 60s upstream lookup cache expired, ${profile.aauthIssuer} refused fresh re-enrollment with HTTP ${lastResult.httpStatus} (${lastResult.upstreamReason ?? 'refused'}).`
         : verdict === 'rate_limited'
           ? `Upstream provider returned HTTP 429; Retry-After honored without polling spam.`
-          : `Provider still returned HTTP ${lastResult.httpStatus}; cache window had not yet evicted.`,
+          : verdict === 'not_confirmed'
+            ? `Upstream provider returned unconfirmed error (HTTP ${String(lastResult.httpStatus)}, ${lastResult.upstreamReason ?? 'error'}) — NOT counted as confirmed revocation.`
+            : `Provider still returned HTTP ${String(lastResult.httpStatus)}; cache window had not yet evicted.`,
   };
 }
