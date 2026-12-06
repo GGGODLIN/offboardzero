@@ -65,13 +65,15 @@ function validateReservedEntry(key: string, val: unknown, src: string): Reserved
     throw new Error(`Corrupt gate state (${src}): reservedInvoices["${key}"] must be an object.`);
   }
   const r = val as Record<string, unknown>;
+  const normalizedTxHash =
+    typeof r.txHash === 'string' && r.txHash.trim().length > 0 ? r.txHash.trim() : null;
   if (
     typeof r.invoiceId !== 'string' ||
     typeof r.canonicalBadgeId !== 'string' ||
     typeof r.status !== 'string' ||
     !VALID_RESERVATION_STATUSES.has(r.status as ReservedInvoiceEntry['status']) ||
     (r.txHash !== null && typeof r.txHash !== 'string') ||
-    (r.status === 'settled' && (typeof r.txHash !== 'string' || r.txHash.trim().length === 0)) ||
+    (r.status === 'settled' && normalizedTxHash === null) ||
     (r.expiryIso !== null && typeof r.expiryIso !== 'string') ||
     typeof r.updatedAt !== 'string'
   ) {
@@ -81,7 +83,7 @@ function validateReservedEntry(key: string, val: unknown, src: string): Reserved
     invoiceId: r.invoiceId,
     canonicalBadgeId: r.canonicalBadgeId,
     status: r.status as ReservedInvoiceEntry['status'],
-    txHash: r.txHash,
+    txHash: normalizedTxHash,
     expiryIso: r.expiryIso,
     updatedAt: r.updatedAt,
   };

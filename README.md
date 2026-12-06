@@ -87,7 +87,7 @@ During live Concordium Testnet verification, calling Hosted MCP `build_transfer`
 
 ---
 
-## Quick Start (Zero Keys Required for Verification; Node.js >= 22.5)
+## Quick Start (Zero Keys Required for Verification; Node.js >= 22.13)
 
 ```bash
 npm install

@@ -20,13 +20,14 @@ function isSqliteBusyError(err: unknown): boolean {
 }
 
 function tightenPermissions(dbPath: string): void {
-  for (const p of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+  chmodSync(dbPath, 0o600);
+  for (const sidecar of [`${dbPath}-wal`, `${dbPath}-shm`]) {
     try {
-      if (existsSync(p)) {
-        chmodSync(p, 0o600);
+      chmodSync(sidecar, 0o600);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw err;
       }
-    } catch {
-      // Ignore race if -wal/-shm disappeared during checkpoint
     }
   }
 }
@@ -37,8 +38,9 @@ function tightenPermissions(dbPath: string): void {
  *
  * - Atomically initializes a brand-new DB via a short temp file + `linkSync` so concurrent
  *   cold-starts never expose a 0-byte or schema-less file on disk and never overwrite existing state.
- * - Fails closed on zero-byte truncated DB files or existing DBs missing `gate_state` / row `id = 1`.
- * - Always closes the SQLite handle if setup/PRAGMA throws (zero FD leaks).
+ * - Fails closed on zero-byte truncated DB files, existing DBs missing `gate_state` / row `id = 1`,
+ *   or permission tightening failures (`chmod 0600`).
+ * - Always closes the SQLite handle and cleans up temp init files on error.
  * - Retries transient `SQLITE_BUSY` during concurrent WAL promotion up to 5s.
  */
 export class FileGateStateStore implements GateStateStore {
@@ -56,20 +58,20 @@ export class FileGateStateStore implements GateStateStore {
     }
 
     const tmpPath = join(dir, `.oz-init-${process.pid}-${randomBytes(4).toString('hex')}.db`);
-    const tmpDb = new DatabaseSync(tmpPath);
     try {
-      tmpDb.exec(`
-        CREATE TABLE gate_state (
-          id INTEGER PRIMARY KEY CHECK (id = 1),
-          payload TEXT NOT NULL
-        );
-      `);
-      tmpDb.prepare('INSERT INTO gate_state (id, payload) VALUES (1, ?)').run(INITIAL_EMPTY_STATE_JSON);
-    } finally {
-      tmpDb.close();
-    }
+      const tmpDb = new DatabaseSync(tmpPath);
+      try {
+        tmpDb.exec(`
+          CREATE TABLE gate_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            payload TEXT NOT NULL
+          );
+        `);
+        tmpDb.prepare('INSERT INTO gate_state (id, payload) VALUES (1, ?)').run(INITIAL_EMPTY_STATE_JSON);
+      } finally {
+        tmpDb.close();
+      }
 
-    try {
       chmodSync(tmpPath, 0o600);
       try {
         linkSync(tmpPath, this.dbPath);
@@ -79,10 +81,14 @@ export class FileGateStateStore implements GateStateStore {
         }
       }
     } finally {
-      try {
-        unlinkSync(tmpPath);
-      } catch {
-        // ignore cleanup race
+      for (const cleanupPath of [tmpPath, `${tmpPath}-journal`, `${tmpPath}-wal`, `${tmpPath}-shm`]) {
+        try {
+          unlinkSync(cleanupPath);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+            // Best-effort temp cleanup; do not mask original error
+          }
+        }
       }
     }
   }
@@ -130,9 +136,10 @@ export class FileGateStateStore implements GateStateStore {
   public load(): GatePersistedState {
     const db = this.openDb();
     try {
-      return this.readExistingRow(db);
-    } finally {
+      const state = this.readExistingRow(db);
       tightenPermissions(this.dbPath);
+      return state;
+    } finally {
       db.close();
     }
   }
@@ -149,6 +156,7 @@ export class FileGateStateStore implements GateStateStore {
           db.prepare('UPDATE gate_state SET payload = ? WHERE id = 1').run(JSON.stringify(validated));
         }
         db.exec('COMMIT;');
+        tightenPermissions(this.dbPath);
         return result;
       } catch (err) {
         try {
@@ -159,7 +167,6 @@ export class FileGateStateStore implements GateStateStore {
         throw err;
       }
     } finally {
-      tightenPermissions(this.dbPath);
       db.close();
     }
   }

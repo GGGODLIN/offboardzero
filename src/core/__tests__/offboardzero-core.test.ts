@@ -691,6 +691,39 @@ describe('SponsoredSettlementGate persistence, safety, and reconciliation invari
       });
       expect(wsGate.getReservedInvoice('inv-ws-hash')?.txHash).toBe('dd'.repeat(32));
 
+      // Pre-upgrade SQLite DB with legacy whitespace txHash on pending_reconcile normalizes to null on load and reconciles cleanly
+      const preUpgradePath = join(dir, 'pre-upgrade-ws.sqlite');
+      const preDb = new DatabaseSync(preUpgradePath);
+      preDb.exec('CREATE TABLE gate_state (id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL);');
+      preDb.prepare('INSERT INTO gate_state (id, payload) VALUES (1, ?)').run(
+        JSON.stringify({
+          schemaVersion: '1.0.0',
+          lifecycle: {},
+          reservedInvoices: {
+            'inv-legacy-ws': {
+              invoiceId: 'inv-legacy-ws',
+              canonicalBadgeId: canonical,
+              status: 'pending_reconcile',
+              txHash: '   ',
+              expiryIso: null,
+              updatedAt: '2026-12-06T09:00:00.000Z',
+            },
+          },
+        }),
+      );
+      preDb.close();
+      const preGate = new SponsoredSettlementGate(
+        TESTNET_PROFILE,
+        'run-pre-upgrade',
+        new FileGateStateStore(preUpgradePath),
+      );
+      expect(preGate.getReservedInvoice('inv-legacy-ws')?.txHash).toBeNull();
+      await preGate.reconcilePendingInvoice('inv-legacy-ws', {
+        resolution: 'finalized_success',
+        txHash: 'ee'.repeat(32),
+      });
+      expect(preGate.getReservedInvoice('inv-legacy-ws')?.txHash).toBe('ee'.repeat(32));
+
       // Concurrent dual-gate race on same SQLite DB: ONLY 1 of 2 gates may reserve & execute sponsor callback!
       const raceFile = join(dir, 'dual-race.sqlite');
       const g1 = new SponsoredSettlementGate(TESTNET_PROFILE, 'run-race', new FileGateStateStore(raceFile));
@@ -733,9 +766,9 @@ describe('SponsoredSettlementGate persistence, safety, and reconciliation invari
       expect([res1.decision, res2.decision].sort()).toEqual(['PENDING_RECONCILE', 'SETTLED_FINALIZED']);
 
       // Real multi-process contention exercising the ACTUAL FileGateStateStore class from cold start!
+      // Uses `node --import tsx` instead of `tsx` CLI to avoid Unix IPC socket EINVAL on long TMPDIR paths.
       const mpFile = join(dir, 'multiprocess.sqlite');
       const gateStoreMod = resolve(process.cwd(), 'src/concordium/gate-store.ts');
-      const tsxBin = resolve(process.cwd(), 'node_modules/.bin/tsx');
       const workerScript = `
         import { FileGateStateStore } from ${JSON.stringify(gateStoreMod)};
         const store = new FileGateStateStore(process.env.MP_DB);
@@ -754,7 +787,7 @@ describe('SponsoredSettlementGate persistence, safety, and reconciliation invari
       `;
       const runChild = (badgeKey: string) =>
         new Promise<number>((resolveCode, rejectErr) => {
-          const child = spawn(tsxBin, ['-e', workerScript], {
+          const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', workerScript], {
             env: { ...process.env, MP_DB: mpFile, MP_KEY: badgeKey },
             stdio: 'ignore',
           });
